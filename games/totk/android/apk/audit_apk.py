@@ -20,7 +20,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools'))
 import games  # noqa: E402
 
-SHADER_LIST = Path(__file__).resolve().parents[2] / 'assets/shader_list.tsv'   # committed: shader hashes and bind states only
+REPO = Path(__file__).resolve().parents[4]
+SHADER_LIST = Path(__file__).resolve().parents[2] / 'assets/shader_list.tsv'   # default (totk) list
 TURNIP_SHA256 = '9b87afeb3d8d30c6a0ad5aab3e0703bc1500e0321e9f17a922106fa556389ec6'   # the pinned Mesa build, MIT
 NATIVE_LIBS = {
     'libtotk.so',          # the runtime (runtime/, android/gfx/)
@@ -105,8 +106,11 @@ def audit(apk, game='totk', release=False):
     source commit (duo_notice). release: a build to be passed on (the notice must name published source)."""
     import hashlib
     problems = []
+    v = games.values(game)
+    shader_list_rel = v['shader_seed']['list']
+    shader_list = REPO / shader_list_rel
     duo_source, duo_assets = duo_package(game)
-    gpl = games.values(game)['gpl_companion']
+    gpl = v['gpl_companion']
     allowed = ALLOWED + (allowed_duo(duo_assets) if gpl else [])
     with zipfile.ZipFile(apk) as z:
         names = z.namelist()
@@ -139,8 +143,8 @@ def audit(apk, game='totk', release=False):
                     problems.append(f'{name}: names a host path ({found.group(0).decode(errors="replace")}...)')
             elif data.startswith(DENIED_MAGIC):
                 problems.append(f'{name}: starts like a game file ({data[:8]!r})')
-            if name == 'assets/shader_list.tsv' and SHADER_LIST.is_file() and data != SHADER_LIST.read_bytes():
-                problems.append(f'{name}: differs from the committed games/totk/assets/shader_list.tsv')
+            if name == 'assets/shader_list.tsv' and shader_list.is_file() and data != shader_list.read_bytes():
+                problems.append(f'{name}: differs from the committed {shader_list_rel}')
             if name.startswith(duo_assets):
                 source = duo_source / name[len(duo_assets):]
                 if not source.is_file() or source.read_bytes() != data:

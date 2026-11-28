@@ -72,11 +72,12 @@ for line in sys.stdin:
     var = req['variant']
     stg = req['stage']
     assert pathlib.Path(req['code']).is_file()
+    assert req.get('depth_minus_w') is False
     em = 4 if (mismatch and stg == 'vs') else models[stg]
     # Valid SPIR-V header (5 words) + OpEntryPoint(15, model, 1, "main\\0\\0\\0\\0", ...) = 6 words
     words = [0x07230203, 0x00010000, 0, 2, 0, (5 << 16) | 15, em, 1, 0x6e69616d, 0]
     (out / f'{{var}}.spv').write_bytes(struct.pack(f'<{{len(words)}}I', *words))
-    (out / f'{{var}}.vk').write_text(f'vk 1\\nstage {{nums[stg]}}\\n')
+    (out / f'{{var}}.vk').write_text(f'vk 1\\nstage {{nums[stg]}}\\ndepth_minus_w {{int(req["depth_minus_w"])}}\\n')
     flat = ';'.join(f'{{k}}:{{s}}={{v if isinstance(v, str) else v["type"]}}'
                     for k in ('attr', 'fout', 'img', 'tex')
                     for s, v in sorted(req.get(k, {{}}).items()))
@@ -137,6 +138,9 @@ class TestPrepareHwaocSeed(unittest.TestCase):
             scope = json.loads((out / 'shader-keys.json').read_text())
             self.assertEqual(scope['source_romfs_sha256'], rsha)
             self.assertEqual(len(scope['keys']), 4)
+            vk_files = list(out.glob('*.vk'))
+            self.assertEqual(len(vk_files), 4)
+            self.assertTrue(all('depth_minus_w 0' in p.read_text() for p in vk_files))
 
     def test_romfs_tree_and_shader_list_variants(self):
         ps_ctl, ps_code = _make_nvn_shader(1, 99)

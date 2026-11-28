@@ -85,7 +85,7 @@ void runtime_game_patches(Module *m) {
     if (mod_ips_build_id(m, bid) && !memcmp(bid, K_130_BUILD_ID, sizeof K_130_BUILD_ID)) {
         uint64_t mend = m->key_off ? m->key_off : m->size;
         if (ktgl_aoc_patch_raw(m->base, m->text_end, m->ro_off, m->data_off, mend) == 1) {
-            fprintf(stderr, "[hwaoc] KTGL UI widget tagger enabled (24 hooks)\n");
+            fprintf(stderr, "[hwaoc] KTGL UI widget tagger enabled (%u hooks)\n", (unsigned)AOC_SITE_COUNT);
         } else {
             fprintf(stderr, "[hwaoc] KTGL UI widget tagger skipped (site/slack mismatch)\n");
         }

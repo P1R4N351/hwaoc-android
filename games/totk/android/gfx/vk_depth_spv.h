@@ -11,7 +11,7 @@
  *     m = OpFMul x, 0.5;  OpStore T, m;  a = OpLoad Z;  c = OpLoad T;  r = Fma a, 0.5, c;  OpStore R, r;
  *     p = OpAccessChain <Output variable>, ..., <int constant 2>;  v = OpLoad R;  OpStore p, v;  OpReturn
  * with float constants 0.0 and 1.0 present in the module and exactly one such site.
- * Authored-by: CPCS */
+ */
 #ifndef VK_DEPTH_SPV_H
 #define VK_DEPTH_SPV_H
 #include <stdint.h>

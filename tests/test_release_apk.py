@@ -83,6 +83,10 @@ class AuditTests(unittest.TestCase):
         self.assertNotEqual(self.audit({**GOOD, 'assets/shader_list.tsv': committed + b'V\t' + b'0' * 64 + b'\t{}\n'}), [])
         stored = self.audit({**GOOD, 'assets/shader_list.tsv': committed}, stored=('assets/shader_list.tsv',))
         self.assertTrue(any('must be compressed' in p for p in stored))
+        hwaoc_list = (ROOT / 'games/hwaoc/assets/shader_list.tsv').read_bytes()
+        self.assertEqual(audit_apk.audit(apk(self.dir / 'hwaoc_ok.apk', {**GOOD, 'assets/shader_list.tsv': hwaoc_list}), game='hwaoc'), [])
+        hwaoc_wrong = audit_apk.audit(apk(self.dir / 'hwaoc_wrong.apk', {**GOOD, 'assets/shader_list.tsv': committed}), game='hwaoc')
+        self.assertTrue(any('games/hwaoc/assets/shader_list.tsv' in p for p in hwaoc_wrong), hwaoc_wrong)
 
     def duo_entries(self, game, notices=True):
         """libduo_host.so and a few files of the game's own package (games.toml duo.package), as build_release packs them,

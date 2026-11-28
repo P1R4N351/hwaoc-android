@@ -329,7 +329,7 @@ def stage_assets(stage, texts, commit=None):
     (stage / 'licenses').mkdir()
     for name, text in texts.items():
         (stage / 'licenses' / name).write_text(text)
-    shutil.copy2(TOTK / 'assets/shader_list.tsv', stage / 'shader_list.tsv')
+    shutil.copy2(REPO / GAME['shader_seed']['list'], stage / 'shader_list.tsv')
     if GAME['gpl_companion']:
         # The game's companion package for libduo_host.so (games.toml duo.package), as Eden Duo ships it minus the load
         # plans (not used yet): pages, code-drawn images and the lists of game files the module reads on the device, no

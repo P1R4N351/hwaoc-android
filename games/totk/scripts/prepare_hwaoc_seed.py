@@ -254,7 +254,7 @@ def _translate_one(process, staging, key, stage, control, code, answers, variant
     code_path.write_bytes(code[0 if stage == 'cs' else 0x30:length])
     request = dict(
         variant=variant, stage=stage, code=str(code_path.resolve()),
-        c1=code[c1:length].hex(), depth_minus_w=True,
+        c1=code[c1:length].hex(), depth_minus_w=False,
         early_fragment_tests=(retained_meta['early_fragment_tests'] if retained_meta
                               else stage == 'ps' and len(control) == 0x880 and bool(control[0x718])),
         **answers,
