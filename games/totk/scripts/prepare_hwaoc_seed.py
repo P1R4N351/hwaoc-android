@@ -144,9 +144,6 @@ def ktgl_shaders(blob):
         hit = blob.find(CTL_MAGIC, pos)
         if hit < 0 or hit + 0x880 > n:
             break
-        if hit % 4 != 0:
-            pos = hit + 1
-            continue
         ctl_len = struct.unpack_from('<I', blob, hit + 0x20)[0]
         key_len = pss.control_key_len(blob[hit:hit + 0x880])
         control = blob[hit:hit + key_len]
@@ -156,11 +153,11 @@ def ktgl_shaders(blob):
         code_end = hit + ctl_len + clen
         if (not 0x7cc <= ctl_len <= 0x900 or stage is None or not 0 < clen <= (16 << 20)
                 or c1 > clen or code_end > n):
-            pos = hit + 4
+            pos = hit + 1
             continue
         code = blob[hit + ctl_len:code_end]
         if stg_num in (0, 1) and (clen < 0x30 or code[:4] != GFX_MAGIC):
-            pos = hit + 4
+            pos = hit + 1
             continue
         yield pss.digest(control + code), stage, control, code
         pos = code_end
@@ -182,7 +179,7 @@ def iter_rdb_shaders(data):
         if tid in SHADER_TIDS or (tid == 0 and _peek_idrk_prefix(pay, flags) in SHADER_PREFIXES):
             dec = decompress_idrk(pay, flags)
             yield from ktgl_shaders(dec)
-        pos = o + ((esz + 3) & ~3)
+        pos = o + esz
 
 
 def _is_shader_rdb_name(rel_path):

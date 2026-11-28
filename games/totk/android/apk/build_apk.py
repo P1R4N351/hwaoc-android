@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools'))
 import games  # noqa: E402  (games/games.toml launcher_background)
 
 ANDROID_NS = 'http://schemas.android.com/apk/res/android'
-PSO_SOURCE = Path(__file__).resolve().parents[2] / 'assets/pso_keys.tsv'
+DEFAULT_PSO_SOURCE = Path(__file__).resolve().parents[2] / 'assets/pso_keys.tsv'
+PSO_SOURCE = DEFAULT_PSO_SOURCE
 PACKAGE = 'com.aure.totk'
 LABEL = 'TotK Native'
 # The Java classes (android/java/com/aure/totk): the launcher is the setup screen, which starts the game activity
@@ -518,16 +519,24 @@ def v2_sign(apk, key, cert, *, v3=True):
     return entries + block + cd + bytes(end)
 
 
-def pso_asset():
-    """assets/pso_keys.bin from assets/pso_keys.tsv: pipeline identifiers only (shader hashes and state words, no game
-    bytes), checked against the shared shader list; None when the list is absent."""
-    if not PSO_SOURCE.is_file():
+def pso_source(game='totk'):
+    """Locate pso_keys.tsv for the requested game unless PSO_SOURCE was overridden (tests)."""
+    if PSO_SOURCE != DEFAULT_PSO_SOURCE:
+        return PSO_SOURCE
+    return (Path(__file__).resolve().parents[4] / games.values(game)['shader_seed']['list']).with_name('pso_keys.tsv')
+
+
+def pso_asset(game='totk'):
+    """assets/pso_keys.bin from the game's pso_keys.tsv: pipeline identifiers only (shader hashes and state words,
+    no game bytes), checked against that game's shader list; None when absent."""
+    source = pso_source(game)
+    if not source.is_file():
         return None
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
     from merge_pso_keys import encode, shader_ids, name, read_tsv
     try:
-        records = read_tsv(PSO_SOURCE)
-        allowed = shader_ids(PSO_SOURCE.with_name('shader_list.tsv'))
+        records = read_tsv(source)
+        allowed = shader_ids(source.with_name('shader_list.tsv'))
         for key_bytes, _, _ in records:
             vs, fs = name(key_bytes[:80]), name(key_bytes[80:160], True)
             if vs[:64] not in allowed or fs and fs[:64] not in allowed:
@@ -600,7 +609,7 @@ def build(args):
                     for p in sorted(asset_root.rglob('*')) if p.is_file()]
     if any(path in ('assets/pso_keys.bin', 'assets/pso_keys.tsv') for path, _ in entries):
         raise SystemExit('duplicate PSO key asset; pso_keys.tsv is the only source')
-    pso = pso_asset()
+    pso = pso_asset(args.game)
     if pso is not None:
         entries.append(('assets/pso_keys.bin', pso))
     key, cert = load_key(args.key, password, make=args.make_key)   # after every input is checked, before any output

@@ -445,6 +445,14 @@ class PsoAssetPackagingTests(unittest.TestCase):
             extra.unlink()
         self.assertFalse(self.output.exists())
 
+    def test_per_game_pso_source_skips_hwaoc_and_respects_override(self):
+        self.source.write_bytes(self.text)
+        self.assertEqual(build_apk.pso_asset('hwaoc'), self.binary)
+        with patch.object(build_apk, 'PSO_SOURCE', build_apk.DEFAULT_PSO_SOURCE):
+            self.assertIsNone(build_apk.pso_asset('hwaoc'))
+            totk_bin = build_apk.pso_asset('totk')
+            self.assertIsNotNone(totk_bin)
+            self.assertTrue(totk_bin.startswith(b'TOTKPS01'))
 
 
 if __name__ == '__main__':

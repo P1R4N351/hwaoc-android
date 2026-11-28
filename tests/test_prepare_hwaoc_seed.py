@@ -321,6 +321,35 @@ class TestPrepareHwaocSeed(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hwaoc_seed.prepare(romfs, t / 'seed_val', xlate, shader_list=slist, validate=True, spirv_val=str(bad_val))
 
+    def test_unaligned_idrk_and_ktgl_shaders_are_extracted(self):
+        c0, k0 = _make_nvn_shader(0, 101)
+        c1, k1 = _make_nvn_shader(1, 102)
+        c2, k2 = _make_nvn_shader(5, 103)
+        c3, k3 = _make_nvn_shader(1, 104)
+        # Entry 0 has odd esz so entry 1 starts at an unaligned offset, and each _S2G3000
+        # payload places shaders at hit % 4 in (1, 2, 3), plus a decoy CTL_MAGIC 1 byte earlier.
+        s2g_0 = (b'_S2G3000' + b'\x00' * 5 + hwaoc_seed.CTL_MAGIC[:1] + hwaoc_seed.CTL_MAGIC
+                 + c0[4:] + k0 + b'\xaa' + c1 + k1 + b'\xbb' * 3)
+        s2g_1 = b'_S2G3000' + b'\x00' * 3 + c2 + k2 + b'\xcc' * 2 + c3 + k3
+        # Make uncompressed IDRK entries with odd first entry size (no 4-byte padding between entries).
+        if len(s2g_0) % 4 == 0:
+            s2g_0 += b'\x00'
+        def raw_idrk(pay):
+            hdr = bytearray(0x38)
+            hdr[0:8] = b'IDRK0000'
+            struct.pack_into('<QQQ', hdr, 8, 0x38 + len(pay), len(pay), len(pay))
+            struct.pack_into('<II', hdr, 0x28, 0x7bcd279f, 0)
+            return bytes(hdr) + pay
+        rdb = raw_idrk(s2g_0) + raw_idrk(s2g_1)
+        found = [(k, stg) for k, stg, _, _ in hwaoc_seed.iter_rdb_shaders(rdb)]
+        expected = [
+            (pss.digest(c0 + k0), 'vs'),
+            (pss.digest(c1 + k1), 'ps'),
+            (pss.digest(c2 + k2), 'cs'),
+            (pss.digest(c3 + k3), 'ps'),
+        ]
+        self.assertEqual(found, expected)
+
 
 if __name__ == '__main__':
     unittest.main()
