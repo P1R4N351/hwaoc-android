@@ -9,7 +9,7 @@
      OpVariable (UniformConstant, set 0, chosen binding) of pointer -> OpTypeSampledImage -> OpTypeImage 2D,
        not depth, not arrayed, not multisampled, sampled;
      every use of the variable is an OpLoad, every use of that value an OpImage, every use of that image an
-       OpImageFetch whose coordinate is an OpCompositeConstruct of exactly two components and whose image
+       OpImageFetch whose coordinate is an OpCompositeConstruct or OpConstantComposite of two components and whose image
        operands are absent or a Lod.
    Anything else refuses the whole module: a half-retyped shader would be worse than the dummy. */
 #ifndef TOTK_VK_TBUF_SPV_H
@@ -57,6 +57,7 @@ static inline int vk_spirv_tbuf(uint32_t **words, size_t *count, const uint32_t 
             if (w[i + 2] == 34) set[w[i + 1]] = w[i + 3] + 1;
         }
         if ((op == 25 && n >= 9) || (op == 27 && n == 3) || (op == 32 && n == 4)) { if (w[i + 1] >= bound) goto done; decl[w[i + 1]] = (uint32_t)i; }
+        if (op == 44 && n == 5) { if (w[i + 2] >= bound) goto done; decl[w[i + 2]] = (uint32_t)i; }
         if (op == 59 && n >= 4 && !first_var) first_var = i;
         if (op == 54) break;   /* functions: no more declarations */
         i += n;
@@ -145,7 +146,8 @@ static inline int vk_spirv_tbuf(uint32_t **words, size_t *count, const uint32_t 
         if (op == 80 && n == 5 && w[i + 2] < bound) decl[w[i + 2]] = (uint32_t)i;      /* two-component construct: remember it */
         if (op == 95 && n >= 5 && w[i + 3] < bound && (mark[w[i + 3]] & M_IMAGE)) {     /* OpImageFetch on a retyped image */
             uint32_t c = w[i + 4]; size_t dc = c < bound ? decl[c] : 0;
-            if (!dc || (w[dc] & 65535) != 80 || (w[dc] >> 16) != 5) goto fail;
+            uint32_t cop = dc ? (w[dc] & 65535) : 0;
+            if (!dc || (cop != 80 && cop != 44) || (w[dc] >> 16) != 5) goto fail;
             if (!(n == 5 || (n == 7 && w[i + 5] == 2))) goto fail;                      /* no operands, or a Lod */
             out[k++] = (5u << 16) | 95; out[k++] = w[i + 1]; out[k++] = w[i + 2]; out[k++] = w[i + 3]; out[k++] = w[dc + 3];
             i += n; continue;

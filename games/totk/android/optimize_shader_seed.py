@@ -22,6 +22,17 @@ import vk_reflect
 FLAGS = ['-O', '--preserve-bindings', '--preserve-interface', '--preserve-spec-constants']
 
 
+def opt_flags(spirv_opt):
+    """Return optimization flags supported by this spirv-opt binary (NDK r28 lacks --preserve-interface)."""
+    r = subprocess.run([spirv_opt, '--help'], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ValueError(f'{spirv_opt} --help failed (exit {r.returncode}): {r.stderr}')
+    help_text = (r.stdout or '') + (r.stderr or '')
+    return list(FLAGS) if '--preserve-interface' in help_text else [
+        flag for flag in FLAGS if flag != '--preserve-interface'
+    ]
+
+
 def tool_version(tool):
     return subprocess.check_output([tool, '--version'], stderr=subprocess.STDOUT, text=True).strip()
 
@@ -108,6 +119,7 @@ def run(args):
         raise ValueError(f'output already exists (choose a fresh directory): {output}')
     for tool in (args.spirv_opt, args.spirv_val):
         subprocess.run([tool, '--version'], check=True, capture_output=True)
+    active_flags = opt_flags(args.spirv_opt)
     excluded = set(getattr(args, 'exclude_key', []))
     if any(len(key) != 64 or any(c not in '0123456789abcdef' for c in key) for key in excluded):
         raise ValueError('--exclude-key requires a complete lowercase SHA-256 guest key')
@@ -146,7 +158,7 @@ def run(args):
                 subprocess.run([args.spirv_val, '--target-env', 'vulkan1.2', str(dest)],
                                check=True, capture_output=True, text=True)
                 opt_input, legalized = dest, True
-            subprocess.run([args.spirv_opt, '--target-env=vulkan1.2', *FLAGS, str(opt_input), '-o', str(dest)],
+            subprocess.run([args.spirv_opt, '--target-env=vulkan1.2', *active_flags, str(opt_input), '-o', str(dest)],
                            check=True, capture_output=True, text=True)
             subprocess.run([args.spirv_val, '--target-env', 'vulkan1.2', str(dest)],
                            check=True, capture_output=True, text=True)
@@ -180,7 +192,7 @@ def run(args):
     for path in sorted(output.iterdir()):
         if path.suffix in ('.spv', '.vk', '.vv'):
             identity.update(path.name.encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
-    summary = dict(source=str(source), modules=len(rows), validated=len(rows), flags=FLAGS,
+    summary = dict(source=str(source), modules=len(rows), validated=len(rows), flags=active_flags,
                    excluded_keys=sorted(excluded), excluded_modules=omitted,
                    spirv_opt=tool_version(args.spirv_opt),
                    spirv_val=tool_version(args.spirv_val),

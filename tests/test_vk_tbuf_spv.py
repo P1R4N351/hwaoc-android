@@ -53,6 +53,20 @@ class TbufRetypeTests(unittest.TestCase):
         index = next(f for f in fetches if len(f) == 3)[2]
         self.assertIn(f'{index} = OpConstant %int 7', text)              # the x component became the texel index
 
+    def test_constant_composite_coordinate_is_retyped(self):
+        text = self.text.replace('         %c7 = OpConstant %int 7',
+                                 '         %c7 = OpConstant %int 7\n        %cc7 = OpConstantComposite %iv2 %c7 %c0')
+        text = text.replace('         %ca = OpCompositeConstruct %iv2 %c7 %c0\n', '')
+        text = text.replace('OpImageFetch %v4 %ia %ca Lod %c0', 'OpImageFetch %v4 %ia %cc7 Lod %c0')
+        r, fixed = self.run_probe(self.assemble('const_comp', text), 1)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('result 1 ', r.stdout)
+        subprocess.run(['spirv-val', '--target-env', ENV, str(fixed)], check=True, capture_output=True, text=True)
+        out = self.dis(fixed)
+        fetches = [l.split('OpImageFetch')[1].split() for l in out.splitlines() if 'OpImageFetch' in l]
+        self.assertEqual(sorted(len(f) for f in fetches), [3, 5])
+        index = next(f for f in fetches if len(f) == 3)[2]
+        self.assertIn(f'{index} = OpConstant %int 7', out)
+
     def test_both_bindings_share_the_new_types(self):
         r, fixed = self.run_probe(self.assemble('both', self.text), 1, 2)
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn('result 2 ', r.stdout)

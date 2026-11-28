@@ -28,6 +28,7 @@ VERSION = 'hwaoc130'
 GAME = 'hwaoc'
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_LIST = REPO_ROOT / 'games/hwaoc/assets/shader_list.tsv'
+ANDROID_DIR = REPO_ROOT / 'games/totk/android'
 CTL_MAGIC = b'\x34\x12\x76\x98'
 GFX_MAGIC = b'\x78\x56\x34\x12'
 IDRK_MAGIC = b'IDRK0000'
@@ -248,7 +249,55 @@ def inventory(romfs, is_tree=False, modules=None, romfs_config=None):
     return shaders, archives, romfs_sha
 
 
-def _translate_one(process, staging, key, stage, control, code, answers, variant, retained_meta, mine, variants):
+def _validate_spv_file(spv_path, spirv_val):
+    r = subprocess.run([spirv_val, '--target-env', 'vulkan1.2', str(spv_path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ValueError(f'spirv-val failed for {spv_path.name}: {r.stderr.strip()}')
+
+
+def _try_resume_variant(staging, key, stage, variant, mine, variants, validate, spirv_val):
+    spv_p, vk_p = staging / f'{variant}.spv', staging / f'{variant}.vk'
+    if not (spv_p.is_file() and vk_p.is_file()):
+        return None
+    try:
+        deps = pss.vulkan_row(staging, key, variant)
+        lines = vk_p.read_text().splitlines()
+        if deps is None or lines[:2] != ['vk 1', f'stage {STAGE_NUMS[stage]}']:
+            return None
+        pss.validate_spirv_stage(spv_p.read_bytes(), stage)
+        if validate:
+            _validate_spv_file(spv_p, spirv_val)
+    except Exception:
+        return None
+    mine.setdefault(deps, variant)
+    variants[variant] = deps
+    (staging / f'{key}.vv').write_text(''.join(f'{v}\t{d}\n' for v, d in variants.items()))
+    return variant
+
+
+def _run_optimize(staging, jobs_count, spirv_opt, spirv_val):
+    if str(ANDROID_DIR) not in sys.path:
+        sys.path.insert(0, str(ANDROID_DIR))
+    import optimize_shader_seed as seed_opt
+    opt_dir = staging.with_name(staging.name + '.opt')
+    if opt_dir.exists():
+        shutil.rmtree(opt_dir)
+    seed_opt.run(argparse.Namespace(
+        source=staging, output=opt_dir, jobs=jobs_count,
+        spirv_opt=spirv_opt, spirv_val=spirv_val, exclude_key=[],
+    ))
+    summary = json.loads((opt_dir / 'optimization.json').read_text())
+    for p in list(staging.iterdir()):
+        if p.suffix in ('.spv', '.vk', '.vv'):
+            p.unlink(missing_ok=True)
+    for p in opt_dir.iterdir():
+        if p.suffix in ('.spv', '.vk', '.vv') or p.name in ('optimization.json', 'optimization.csv'):
+            shutil.move(str(p), str(staging / p.name))
+    shutil.rmtree(opt_dir, ignore_errors=True)
+    return summary
+
+
+def _translate_one(process, staging, key, stage, control, code, answers, variant, retained_meta, mine, variants, validate=False, spirv_val='spirv-val'):
     c1, length = struct.unpack_from('<II', control, 0x700)
     code_path = staging / f'{variant}.code'
     code_path.write_bytes(code[0 if stage == 'cs' else 0x30:length])
@@ -277,6 +326,8 @@ def _translate_one(process, staging, key, stage, control, code, answers, variant
     if deps is None or lines[:2] != ['vk 1', f'stage {STAGE_NUMS[stage]}']:
         raise ValueError(f'prepared shader identity mismatch: {variant}')
     pss.validate_spirv_stage((staging / f'{variant}.spv').read_bytes(), stage)
+    if validate:
+        _validate_spv_file(staging / f'{variant}.spv', spirv_val)
     if deps in mine and retained_meta is None:
         for suf in ('.spv', '.vk'):
             (staging / f'{variant}{suf}').unlink(missing_ok=True)
@@ -288,7 +339,7 @@ def _translate_one(process, staging, key, stage, control, code, answers, variant
     return 'ok', variant
 
 
-def _process_key(proc, key, indices, jobs, shaders, staging, retained, shared):
+def _process_key(proc, key, indices, jobs, shaders, staging, retained, shared, resume=False, validate=False, spirv_val='spirv-val'):
     mine, variants = {}, {}
     stage, control, code, source = shaders[key]
     lock, completed, failed, produced, done, started = shared
@@ -299,7 +350,11 @@ def _process_key(proc, key, indices, jobs, shaders, staging, retained, shared):
         ret = retained.get(variant)
         if why == 'listed' and ret is None and json.dumps(answers, sort_keys=True, separators=(',', ':')) in mine:
             continue
-        status, info = _translate_one(proc, staging, key, stage, control, code, answers, variant, ret, mine, variants)
+        resumed = _try_resume_variant(staging, key, stage, variant, mine, variants, validate, spirv_val) if resume else None
+        if resumed is not None:
+            status, info = 'ok', resumed
+        else:
+            status, info = _translate_one(proc, staging, key, stage, control, code, answers, variant, ret, mine, variants, validate=validate, spirv_val=spirv_val)
         with lock:
             if status == 'ok':
                 completed.append(info)
@@ -314,7 +369,7 @@ def _process_key(proc, key, indices, jobs, shaders, staging, retained, shared):
             produced[key] = mine
 
 
-def _run_workers(jobs, shaders, staging, translator, retained):
+def _run_workers(jobs, shaders, staging, translator, retained, jobs_count=None, resume=False, validate=False, spirv_val='spirv-val'):
     by_key = {}
     for idx, job in enumerate(jobs):
         by_key.setdefault(job[0], []).append(idx)
@@ -334,7 +389,8 @@ def _run_workers(jobs, shaders, staging, translator, retained):
                         item = next(pending, None)
                     if item is None:
                         return
-                    _process_key(proc, item[0], item[1], jobs, shaders, staging, retained, shared)
+                    _process_key(proc, item[0], item[1], jobs, shaders, staging, retained, shared,
+                                 resume=resume, validate=validate, spirv_val=spirv_val)
             except BaseException:
                 stop.set()
                 raise
@@ -342,17 +398,20 @@ def _run_workers(jobs, shaders, staging, translator, retained):
                 if proc.stdin:
                     proc.stdin.close()
 
-    workers = max(1, min(8, os.cpu_count() or 4, len(by_key)))
+    cap = max(1, min(24, os.cpu_count() or 4)) if jobs_count is None else jobs_count
+    workers = max(1, min(cap, len(by_key)))
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for f in [pool.submit(worker) for _ in range(workers)]:
             f.result()
     return completed, failed, produced, time.monotonic() - started
 
 
-def _finalize_seed(staging, output, shaders, archives, identity, completed, failed, retained_names, elapsed):
+def _finalize_seed(staging, output, shaders, archives, identity, completed, failed, retained_names, elapsed, opt_summary=None):
     wanted = set()
     for variant in completed:
         wanted.update([variant + '.spv', variant + '.vk', variant.split('-')[0] + '.vv'])
+    if opt_summary is not None:
+        wanted.update(['optimization.json', 'optimization.csv'])
     for p in staging.iterdir():
         if p.name not in wanted:
             p.unlink(missing_ok=True)
@@ -364,6 +423,11 @@ def _finalize_seed(staging, output, shaders, archives, identity, completed, fail
         skipped=failed, archives=archives, seconds=elapsed,
         files={p.name: pss.digest(p.read_bytes()) for p in sorted(staging.iterdir()) if p.name in wanted_final},
     )
+    if opt_summary is not None:
+        report['optimization'] = {k: opt_summary[k] for k in (
+            'bytes_before', 'bytes_after', 'instructions_before', 'instructions_after',
+            'spirv_opt', 'flags', 'validated', 'legalized_storage_image_write_capability',
+        ) if k in opt_summary}
     if retained_names:
         report['retained_variants'] = len(retained_names)
     (staging / 'seed-manifest.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -373,9 +437,9 @@ def _finalize_seed(staging, output, shaders, archives, identity, completed, fail
     return report
 
 
-def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed):
+def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed, optimized=False):
     identity = dict(
-        schema=1, chain=pss.CHAIN, version=VERSION, game=GAME, vulkan=True,
+        schema=1, chain=pss.CHAIN, version=VERSION, game=GAME, vulkan=True, optimized=bool(optimized),
         source_romfs_sha256=romfs_sha, translator_sha256=pss.digest(Path(translator).read_bytes()),
         gather_bias=os.environ.get('TOTK_GATHER_BIAS') != '0',
         early_fragment_tests_policy=pss.EARLY_FRAGMENT_TESTS_POLICY,
@@ -388,35 +452,45 @@ def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_
 
 
 def prepare(romfs, output, translator, *, is_tree=False, shader_list=None, modules=None,
-            romfs_config=None, retain_vulkan_seed=None, pack=True):
-    """Discover, translate, verify, and optionally pack the hwaoc130 Vulkan shader seed."""
+            romfs_config=None, retain_vulkan_seed=None, pack=True, jobs=None,
+            resume=False, validate=False, optimize=False, spirv_opt='spirv-opt', spirv_val='spirv-val'):
+    """Discover, translate, verify, optionally optimize, and optionally pack the hwaoc130 Vulkan shader seed."""
+    jobs_count = max(1, min(24, os.cpu_count() or 4)) if jobs is None else int(jobs)
+    if jobs_count < 1:
+        raise ValueError('--jobs must be positive')
+    if validate and not optimize:
+        subprocess.run([spirv_val, '--version'], check=True, capture_output=True)
     shader_list = Path(shader_list) if shader_list else DEFAULT_LIST
     shared = ShaderList.load(shader_list)
     retained = pss.retained_vulkan_requests(retain_vulkan_seed)
     shaders, archives, romfs_sha = inventory(romfs, is_tree=is_tree, modules=modules, romfs_config=romfs_config)
-    identity = _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed)
+    identity = _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed, optimized=optimize)
     report = pss.reusable_seed(output, identity, min_shaders=1)
     if report is None:
         staging = output.with_name(output.name + '.partial')
-        if staging.exists():
+        if staging.exists() and not resume:
             shutil.rmtree(staging)
-        staging.mkdir(parents=True)
-        jobs = pss.plan(shaders, set(shaders), shared.variants, all_default=True, game=GAME)
-        scheduled = {variant for _, _, variant, _ in jobs}
+        staging.mkdir(parents=True, exist_ok=True)
+        plan_jobs = pss.plan(shaders, set(shaders), shared.variants, all_default=True, game=GAME)
+        scheduled = {variant for _, _, variant, _ in plan_jobs}
         retained_names = {v for v, req in retained.items() if req['key'] in shaders}
         for variant in sorted(retained_names):
             req = retained[variant]
             if req['stage'] != shaders[req['key']][0]:
                 raise ValueError(f'retained shader stage disagrees with game inventory: {variant}')
             if variant not in scheduled:
-                jobs.append((req['key'], req['answers'], variant, 'retained'))
-        completed, failed, produced, elapsed = _run_workers(jobs, shaders, staging, translator, retained)
+                plan_jobs.append((req['key'], req['answers'], variant, 'retained'))
+        completed, failed, produced, elapsed = _run_workers(
+            plan_jobs, shaders, staging, translator, retained,
+            jobs_count=jobs_count, resume=resume, validate=validate, spirv_val=spirv_val,
+        )
         missing_retained = retained_names - set(completed)
         if missing_retained:
             raise ValueError(f'retained Vulkan variants failed translation: {sorted(missing_retained)}')
         if not produced:
             raise ValueError('no AoC shaders translated successfully')
-        report = _finalize_seed(staging, output, shaders, archives, identity, completed, failed, retained_names, elapsed)
+        opt_summary = _run_optimize(staging, jobs_count, spirv_opt, spirv_val) if optimize else None
+        report = _finalize_seed(staging, output, shaders, archives, identity, completed, failed, retained_names, elapsed, opt_summary=opt_summary)
     if pack:
         packed = pack_seed(output)
         sid = _hash_files_bounded([packed])
@@ -438,6 +512,12 @@ def build_parser():
     parser.add_argument('--output', type=Path, required=True, help='Destination shader seed folder')
     parser.add_argument('--shader-list', type=Path, default=DEFAULT_LIST, help='Shared shader list TSV path')
     parser.add_argument('--retain-vulkan-seed', type=Path, help='Existing loose Vulkan seed whose variants stay named')
+    parser.add_argument('--jobs', type=int, default=None, help='Parallel translator/optimizer workers (default: min(24, cpu_count))')
+    parser.add_argument('--resume', action='store_true', help='Reuse valid translated modules already in <output>.partial')
+    parser.add_argument('--validate', action='store_true', help='Run spirv-val --target-env vulkan1.2 on every translated module')
+    parser.add_argument('--optimize', action='store_true', help='Run optimize_shader_seed.py (spirv-opt -O + spirv-val) before packing')
+    parser.add_argument('--spirv-opt', default='spirv-opt', help='Path to spirv-opt binary')
+    parser.add_argument('--spirv-val', default='spirv-val', help='Path to spirv-val binary')
     parser.add_argument('--no-pack', action='store_true', help='Leave loose .spv/.vk/.vv files without seed.vkpack')
     return parser
 
@@ -452,6 +532,8 @@ def main(argv=None):
         sys.exit(f'prepare_hwaoc_seed: missing translator binary: {args.translator}')
     if args.shader_list and not args.shader_list.is_file():
         sys.exit(f'prepare_hwaoc_seed: missing shader list: {args.shader_list}')
+    if args.jobs is not None and args.jobs < 1:
+        sys.exit('prepare_hwaoc_seed: --jobs must be positive')
     report = prepare(
         src.resolve(), args.output.resolve(), args.translator.resolve(),
         is_tree=bool(args.romfs_tree),
@@ -460,6 +542,8 @@ def main(argv=None):
         romfs_config=args.romfs_config.resolve() if args.romfs_config else None,
         retain_vulkan_seed=args.retain_vulkan_seed.resolve() if args.retain_vulkan_seed else None,
         pack=not args.no_pack,
+        jobs=args.jobs, resume=args.resume, validate=args.validate,
+        optimize=args.optimize, spirv_opt=args.spirv_opt, spirv_val=args.spirv_val,
     )
     print(f'[{VERSION}] prepared {report["shaders"]} variants of {report["discovered"]} shaders '
           f'({len(report["skipped"])} failed)', flush=True)

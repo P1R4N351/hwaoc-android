@@ -55,13 +55,15 @@ def _write_runtime_index(folder, files):
     (folder / 'runtime-index.bin').write_bytes(hdr + rows + strings)
 
 
-def _write_mock_translator(path, mismatch_stage=False):
-    script = f"""#!{sys.executable}
+def _write_mock_translator(path, mismatch_stage=False, log_path=None, full_spirv=False):
+    script = fr"""#!{sys.executable}
 import json, pathlib, struct, sys
 
 argv = sys.argv[1:]
 out = pathlib.Path(argv[argv.index('--out') + 1])
 mismatch = {mismatch_stage!r}
+log_path = {str(log_path) if log_path else None!r}
+full_spirv = {full_spirv!r}
 models = {{'vs': 0, 'ps': 4, 'cs': 5}}
 nums = {{'vs': 0, 'ps': 1, 'cs': 5}}
 
@@ -73,19 +75,42 @@ for line in sys.stdin:
     stg = req['stage']
     assert pathlib.Path(req['code']).is_file()
     assert req.get('depth_minus_w') is False
+    if log_path:
+        with open(log_path, 'a') as lf:
+            lf.write(f'{{var}}\n')
     em = 4 if (mismatch and stg == 'vs') else models[stg]
-    # Valid SPIR-V header (5 words) + OpEntryPoint(15, model, 1, "main\\0\\0\\0\\0", ...) = 6 words
-    words = [0x07230203, 0x00010000, 0, 2, 0, (5 << 16) | 15, em, 1, 0x6e69616d, 0]
+    local_line = 'local 8 1 1\n' if (full_spirv and stg == 'cs') else ''
+    if full_spirv and not mismatch:
+        words = [
+            0x07230203, 0x00010500, 0, 5, 0,
+            (2 << 16) | 17, 1,
+            (3 << 16) | 14, 0, 1,
+            (5 << 16) | 15, em, 1, 0x6e69616d, 0,
+        ]
+        if stg == 'ps':
+            words += [(3 << 16) | 16, 1, 7]
+        elif stg == 'cs':
+            words += [(6 << 16) | 16, 1, 17, 8, 1, 1]
+        words += [
+            (2 << 16) | 19, 2,
+            (3 << 16) | 33, 3, 2,
+            (5 << 16) | 54, 2, 1, 0, 3,
+            (2 << 16) | 248, 4,
+            (1 << 16) | 253,
+            (1 << 16) | 56,
+        ]
+    else:
+        words = [0x07230203, 0x00010000, 0, 2, 0, (5 << 16) | 15, em, 1, 0x6e69616d, 0]
     (out / f'{{var}}.spv').write_bytes(struct.pack(f'<{{len(words)}}I', *words))
-    (out / f'{{var}}.vk').write_text(f'vk 1\\nstage {{nums[stg]}}\\ndepth_minus_w {{int(req["depth_minus_w"])}}\\n')
+    (out / f'{{var}}.vk').write_text(f'vk 1\nstage {{nums[stg]}}\n{{local_line}}depth_minus_w {{int(req["depth_minus_w"])}}\n')
     flat = ';'.join(f'{{k}}:{{s}}={{v if isinstance(v, str) else v["type"]}}'
                     for k in ('attr', 'fout', 'img', 'tex')
                     for s, v in sorted(req.get(k, {{}}).items()))
     key = var.split('-')[0]
     vv = out / f'{{key}}.vv'
     prev = vv.read_text() if vv.is_file() else ''
-    vv.write_text(prev + f'{{var}}\\t{{flat}}\\n')
-    sys.stdout.write(json.dumps({{'ok': True}}) + '\\n')
+    vv.write_text(prev + f'{{var}}\t{{flat}}\n')
+    sys.stdout.write(json.dumps({{'ok': True}}) + '\n')
     sys.stdout.flush()
 """
     path.write_text(script)
@@ -205,6 +230,96 @@ class TestPrepareHwaocSeed(unittest.TestCase):
             _write_mock_translator(xlate, mismatch_stage=True)
             with self.assertRaises(ValueError):
                 hwaoc_seed.prepare(romfs, t / 'seed', xlate, shader_list=t / 'missing.tsv')
+
+
+    def test_resume_and_jobs_skips_completed_partial_variants(self):
+        vs_ctl, vs_code = _make_nvn_shader(0, 10)
+        ps_ctl, ps_code = _make_nvn_shader(1, 20)
+        vs_key = pss.digest(vs_ctl + vs_code)
+        ps_key = pss.digest(ps_ctl + ps_code)
+        ans_json = json.dumps(pss.ANSWERS, sort_keys=True, separators=(',', ':'))
+        sfx = hashlib.sha256(ans_json.encode()).hexdigest()[:12]
+        vs_var = f'{vs_key}-{sfx}'
+        ps_var = f'{ps_key}-{sfx}'
+        dok = b'_DOK0000' + b'\0' * 0x20 + vs_ctl + vs_code + ps_ctl + ps_code
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            tree = t / 'tree'
+            (tree / 'asset').mkdir(parents=True)
+            hdr = bytearray(0x38)
+            hdr[0:8] = b'IDRK0000'
+            struct.pack_into('<QQQ', hdr, 8, 0x38 + len(dok), len(dok), len(dok))
+            struct.pack_into('<II', hdr, 0x28, 0x20a6a0bb, 0)
+            (tree / 'asset/system.rdb.bin').write_bytes(bytes(hdr) + dok)
+
+            out = t / 'seed'
+            partial = t / 'seed.partial'
+            partial.mkdir()
+            words = [0x07230203, 0x00010000, 0, 2, 0, (5 << 16) | 15, 0, 1, 0x6e69616d, 0]
+            (partial / f'{vs_var}.spv').write_bytes(struct.pack(f'<{len(words)}I', *words))
+            (partial / f'{vs_var}.vk').write_text('vk 1\nstage 0\ndepth_minus_w 0\n')
+            (partial / f'{vs_key}.vv').write_text(f'{vs_var}\t\n')
+
+            log = t / 'translated.log'
+            xlate = t / 'mock_xlate'
+            _write_mock_translator(xlate, log_path=log)
+            slist = t / 'shader_list.tsv'
+            slist.write_text('# empty\n')
+
+            report = hwaoc_seed.prepare(tree, out, xlate, is_tree=True, shader_list=slist, jobs=2, resume=True)
+            self.assertEqual(report['shaders'], 2)
+            translated = log.read_text().splitlines()
+            self.assertEqual(translated, [ps_var])
+            self.assertTrue((out / 'seed.vkpack').is_file())
+
+    def test_optimize_and_validate_with_real_spirv_tools(self):
+        import shutil
+        if not (shutil.which('spirv-opt') and shutil.which('spirv-val')):
+            self.skipTest('needs spirv-opt and spirv-val')
+        vs_ctl, vs_code = _make_nvn_shader(0, 31)
+        cs_ctl, cs_code = _make_nvn_shader(5, 32)
+        s2g = b'_S2G3000' + b'\0' * 0x20 + vs_ctl + vs_code + cs_ctl + cs_code
+        idrk = _wrap_idrk_chunked(s2g)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            romfs = t / 'romfs'
+            romfs.mkdir()
+            (romfs / 'romfs.bin').write_bytes(idrk)
+            _write_runtime_index(romfs, [('asset/system.rdb.bin', 0, len(idrk))])
+            xlate = t / 'mock_xlate'
+            _write_mock_translator(xlate, full_spirv=True)
+            slist = t / 'shader_list.tsv'
+            slist.write_text('# empty\n')
+            out = t / 'seed'
+
+            report = hwaoc_seed.prepare(romfs, out, xlate, shader_list=slist, jobs=2, validate=True, optimize=True)
+            self.assertTrue(report['optimized'])
+            self.assertEqual(report['optimization']['validated'], 2)
+            self.assertTrue((out / 'optimization.json').is_file())
+            self.assertTrue((out / 'seed.vkpack').is_file())
+
+    def test_jobs_and_validate_negative_controls(self):
+        vs_ctl, vs_code = _make_nvn_shader(0, 41)
+        idrk = _wrap_idrk_chunked(b'_S2G3000' + b'\0' * 0x20 + vs_ctl + vs_code)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            romfs = t / 'romfs'
+            romfs.mkdir()
+            (romfs / 'romfs.bin').write_bytes(idrk)
+            _write_runtime_index(romfs, [('asset/system.rdb.bin', 0, len(idrk))])
+            xlate = t / 'mock_xlate'
+            _write_mock_translator(xlate)
+            slist = t / 'shader_list.tsv'
+            slist.write_text('# empty\n')
+            with self.assertRaisesRegex(ValueError, '--jobs'):
+                hwaoc_seed.prepare(romfs, t / 'seed', xlate, shader_list=slist, jobs=0)
+            bad_val = t / 'fail_val'
+            bad_val.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then exit 0; fi\necho bad >&2; exit 1\n')
+            bad_val.chmod(0o755)
+            with self.assertRaises(ValueError):
+                hwaoc_seed.prepare(romfs, t / 'seed_val', xlate, shader_list=slist, validate=True, spirv_val=str(bad_val))
 
 
 if __name__ == '__main__':
