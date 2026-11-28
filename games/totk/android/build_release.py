@@ -384,7 +384,8 @@ def package(*, out, dex, libs, translator, turnip, assets, key, key_pass_env=Non
                          f' --game {GAME["game_id"]} (needs Pillow)')
     cmd = [sys.executable, HERE / 'apk/build_apk.py', '--dex', dex, *sum((['--lib', str(p)] for p in libs), []),
            '--ondevice-xlate', translator, '--assets', assets, '--launcher-mipmaps', icons, '--out', out, '--key', key,
-           '--version-code', str(version_code), '--version-name', version_name, '--min-sdk', str(API), '--target-sdk', str(API)]
+           '--game', GAME['game_id'], '--version-code', str(version_code), '--version-name', version_name,
+           '--min-sdk', str(API), '--target-sdk', str(API)]
     cmd += (['--key-pass-env', key_pass_env] if key_pass_env else []) + (['--make-key'] if make_key else [])
     cmd += IDENTITY
     cmd += (['--release'] if release else []) + (['--timestamp', str(timestamp)] if timestamp is not None else [])

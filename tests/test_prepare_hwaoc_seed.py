@@ -350,6 +350,38 @@ class TestPrepareHwaocSeed(unittest.TestCase):
         ]
         self.assertEqual(found, expected)
 
+    def test_optimize_exclude_key_omits_invalid_module(self):
+        import shutil
+        if not (shutil.which('spirv-opt') and shutil.which('spirv-val')):
+            self.skipTest('needs spirv-opt and spirv-val')
+        vs_ctl, vs_code = _make_nvn_shader(0, 51)
+        cs_ctl, cs_code = _make_nvn_shader(5, 52)
+        cs_key = pss.digest(cs_ctl + cs_code)
+        s2g = b'_S2G3000' + b'\x00' * 0x20 + vs_ctl + vs_code + cs_ctl + cs_code
+        idrk = _wrap_idrk_chunked(s2g)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            romfs = t / 'romfs'
+            romfs.mkdir()
+            (romfs / 'romfs.bin').write_bytes(idrk)
+            _write_runtime_index(romfs, [('asset/system.rdb.bin', 0, len(idrk))])
+            xlate = t / 'mock_xlate'
+            _write_mock_translator(xlate, full_spirv=True)
+            slist = t / 'shader_list.tsv'
+            slist.write_text('# empty\n')
+            out = t / 'seed'
+
+            report = hwaoc_seed.prepare(
+                romfs, out, xlate, shader_list=slist, jobs=2, optimize=True, exclude_keys=[cs_key],
+            )
+            self.assertEqual(report['shaders'], 1)
+            self.assertEqual(report['optimization']['validated'], 1)
+            self.assertEqual(report['optimization']['excluded_keys'], [cs_key])
+            opt_meta = json.loads((out / 'optimization.json').read_text())
+            self.assertEqual(opt_meta['excluded_keys'], [cs_key])
+            self.assertFalse((out / f'{cs_key}.vv').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

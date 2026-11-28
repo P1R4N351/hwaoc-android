@@ -272,7 +272,7 @@ def _try_resume_variant(staging, key, stage, variant, mine, variants, validate, 
     return variant
 
 
-def _run_optimize(staging, jobs_count, spirv_opt, spirv_val):
+def _run_optimize(staging, jobs_count, spirv_opt, spirv_val, exclude_keys=None):
     if str(ANDROID_DIR) not in sys.path:
         sys.path.insert(0, str(ANDROID_DIR))
     import optimize_shader_seed as seed_opt
@@ -281,7 +281,7 @@ def _run_optimize(staging, jobs_count, spirv_opt, spirv_val):
         shutil.rmtree(opt_dir)
     seed_opt.run(argparse.Namespace(
         source=staging, output=opt_dir, jobs=jobs_count,
-        spirv_opt=spirv_opt, spirv_val=spirv_val, exclude_key=[],
+        spirv_opt=spirv_opt, spirv_val=spirv_val, exclude_key=list(exclude_keys or []),
     ))
     summary = json.loads((opt_dir / 'optimization.json').read_text())
     for p in list(staging.iterdir()):
@@ -424,6 +424,7 @@ def _finalize_seed(staging, output, shaders, archives, identity, completed, fail
         report['optimization'] = {k: opt_summary[k] for k in (
             'bytes_before', 'bytes_after', 'instructions_before', 'instructions_after',
             'spirv_opt', 'flags', 'validated', 'legalized_storage_image_write_capability',
+            'excluded_keys',
         ) if k in opt_summary}
     if retained_names:
         report['retained_variants'] = len(retained_names)
@@ -434,7 +435,7 @@ def _finalize_seed(staging, output, shaders, archives, identity, completed, fail
     return report
 
 
-def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed, optimized=False):
+def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed, optimized=False, exclude_keys=None):
     identity = dict(
         schema=1, chain=pss.CHAIN, version=VERSION, game=GAME, vulkan=True, optimized=bool(optimized),
         source_romfs_sha256=romfs_sha, translator_sha256=pss.digest(Path(translator).read_bytes()),
@@ -443,6 +444,8 @@ def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_
         preparation_sha256=pss.digest(Path(__file__).read_bytes()),
         shader_list_sha256=pss.digest(shader_list.read_bytes()) if shader_list.is_file() else None,
     )
+    if exclude_keys:
+        identity['excluded_keys'] = sorted(exclude_keys)
     if retain_vulkan_seed is not None:
         identity['retained_vulkan_sha256'] = pss.digest(json.dumps(retained, sort_keys=True, separators=(',', ':')).encode())
     return identity
@@ -450,7 +453,8 @@ def _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_
 
 def prepare(romfs, output, translator, *, is_tree=False, shader_list=None, modules=None,
             romfs_config=None, retain_vulkan_seed=None, pack=True, jobs=None,
-            resume=False, validate=False, optimize=False, spirv_opt='spirv-opt', spirv_val='spirv-val'):
+            resume=False, validate=False, optimize=False, spirv_opt='spirv-opt', spirv_val='spirv-val',
+            exclude_keys=None):
     """Discover, translate, verify, optionally optimize, and optionally pack the hwaoc130 Vulkan shader seed."""
     jobs_count = max(1, min(24, os.cpu_count() or 4)) if jobs is None else int(jobs)
     if jobs_count < 1:
@@ -461,7 +465,9 @@ def prepare(romfs, output, translator, *, is_tree=False, shader_list=None, modul
     shared = ShaderList.load(shader_list)
     retained = pss.retained_vulkan_requests(retain_vulkan_seed)
     shaders, archives, romfs_sha = inventory(romfs, is_tree=is_tree, modules=modules, romfs_config=romfs_config)
-    identity = _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed, optimized=optimize)
+    excluded = sorted(set(exclude_keys or []))
+    identity = _build_identity(translator, romfs_sha, shader_list, retained, retain_vulkan_seed,
+                               optimized=optimize, exclude_keys=excluded)
     report = pss.reusable_seed(output, identity, min_shaders=1)
     if report is None:
         staging = output.with_name(output.name + '.partial')
@@ -486,8 +492,9 @@ def prepare(romfs, output, translator, *, is_tree=False, shader_list=None, modul
             raise ValueError(f'retained Vulkan variants failed translation: {sorted(missing_retained)}')
         if not produced:
             raise ValueError('no AoC shaders translated successfully')
-        opt_summary = _run_optimize(staging, jobs_count, spirv_opt, spirv_val) if optimize else None
-        report = _finalize_seed(staging, output, shaders, archives, identity, completed, failed, retained_names, elapsed, opt_summary=opt_summary)
+        opt_summary = _run_optimize(staging, jobs_count, spirv_opt, spirv_val, exclude_keys=excluded) if optimize else None
+        kept = [v for v in completed if v.split('-')[0] not in set(excluded)] if excluded else completed
+        report = _finalize_seed(staging, output, shaders, archives, identity, kept, failed, retained_names, elapsed, opt_summary=opt_summary)
     if pack:
         packed = pack_seed(output)
         sid = _hash_files_bounded([packed])
@@ -515,6 +522,8 @@ def build_parser():
     parser.add_argument('--optimize', action='store_true', help='Run optimize_shader_seed.py (spirv-opt -O + spirv-val) before packing')
     parser.add_argument('--spirv-opt', default='spirv-opt', help='Path to spirv-opt binary')
     parser.add_argument('--spirv-val', default='spirv-val', help='Path to spirv-val binary')
+    parser.add_argument('--exclude-key', action='append', default=[],
+                        help='Explicitly omit a proven invalid guest key during --optimize (recorded in optimization.json)')
     parser.add_argument('--no-pack', action='store_true', help='Leave loose .spv/.vk/.vv files without seed.vkpack')
     return parser
 
@@ -541,6 +550,7 @@ def main(argv=None):
         pack=not args.no_pack,
         jobs=args.jobs, resume=args.resume, validate=args.validate,
         optimize=args.optimize, spirv_opt=args.spirv_opt, spirv_val=args.spirv_val,
+        exclude_keys=args.exclude_key,
     )
     print(f'[{VERSION}] prepared {report["shaders"]} variants of {report["discovered"]} shaders '
           f'({len(report["skipped"])} failed)', flush=True)
