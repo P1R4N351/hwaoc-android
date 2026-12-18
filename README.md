@@ -133,6 +133,8 @@ If this work is useful to you, donations are gratefully accepted. They are volun
 
 - Bitcoin: `bc1q4a3lqcg87rvw7vxulausdqhhuwkwwa6w6v4mxx`
 - VitaDB profile: [PiSCES](https://www.rinnegatamante.eu/vitadb/#/user/PiSCES)
+- Hugging Face: [P1R4N351](https://huggingface.co/P1R4N351)
+- Eden Forgejo (Switch ports, BananaNative): [P1R4N351](https://git.eden-emu.dev/P1R4N351)
 
 Download builds only from this repository's [Releases](https://github.com/P1R4N351/hwaoc-android/releases). Nobody will ever ask you for keys, game files or account details.
 
