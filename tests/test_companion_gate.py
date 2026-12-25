@@ -41,9 +41,15 @@ public final class HandlerThread {
 public final class SystemClock {
     public static long elapsedRealtime() { return 0; }
 }''',
+    'android/content/SharedPreferences.java': '''package android.content;
+public interface SharedPreferences {
+    boolean getBoolean(String key, boolean defValue);
+}''',
     'android/content/Context.java': '''package android.content;
 public class Context {
+    public static final int MODE_PRIVATE = 0;
     public void startActivity(Intent intent) { throw new AssertionError("the probe reports no game error"); }
+    public SharedPreferences getSharedPreferences(String name, int mode) { return (k, d) -> d; }
 }''',
     'android/content/Intent.java': '''package android.content;
 public class Intent {
@@ -175,6 +181,15 @@ public final class DuoSurfaceView extends android.view.View implements Companion
     public void onGameState(CompanionState state) {}
 }''',
     # CompanionContent (real, below) builds one for the controller; the gate itself never does.
+    'com/aure/totk/companion/WarriorsCompanionView.java': '''package com.aure.totk.companion;
+import android.content.Context;
+public final class WarriorsCompanionView extends android.view.View implements CompanionScreen {
+    WarriorsCompanionView(Context context, DataSource source) {}
+    public android.view.View view() { return this; }
+    public void setPage(int page) {}
+    public int page() { return 0; }
+    public void onGameState(CompanionState state) {}
+}''',
     'com/aure/totk/companion/CompanionView.java': '''package com.aure.totk.companion;
 import android.content.Context;
 public final class CompanionView extends android.view.View implements CompanionScreen {
@@ -222,8 +237,11 @@ final class GameFeedback {
 }''',
     'com/aure/totk/BifrostBridge.java': '''package com.aure.totk;
 final class BifrostBridge {
+    public static volatile boolean syncScreenBrightness = true;
+    static void setEnabled(boolean on) {}
     static BifrostBridge create(Object activity) { return null; }   // the probe's device has no Bifrost
     void start() {}
+    void pause() {}
     void stop() {}
     void close() {}
 }''',

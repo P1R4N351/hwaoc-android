@@ -176,7 +176,7 @@ static uint64_t g_wb_alias_maps,g_wb_alias_bytes,g_pool_bytes,g_pool_identity;
 static pthread_mutex_t g_pool_mu=PTHREAD_MUTEX_INITIALIZER;
 typedef struct { uintptr_t va,end;pool_ent *owner;uint64_t off; } alias_ent;
 static pool_ent *pool_slots[8],**g_pools=pool_slots;
-static int g_npool,g_nalias,g_wb_alias_enabled;
+static int g_npool,g_nalias,g_wb_alias_enabled;static int g_pool_map_dirty;
 static int g_cappool=8,g_pool_cpu;
 enum { POOLS_HOST=1,POOLS_EXPORT,POOLS_HEAP };
 static int g_pool_mode=POOLS_HOST;
@@ -319,17 +319,40 @@ int main(int argc,char **argv) {
 def resource_probe(resources=None, pools=None, scenarios=RESOURCE_SCENARIOS):
     resources = resources if resources is not None else (GFX / 'vk_res.c').read_text()
     pools = pools if pools is not None else (GFX / 'nvn_vk.c').read_text()
+    has_fast = 'vk_edge_state edge;' in resources
     code = RESOURCE_PREFIX
+    if has_fast:
+        code += '\n'.join([
+            '#include "vk_edge_guard.h"', '#include "vk_res_fast.h"', '#include "vk_tbuf_fast.h"',
+            '#include "vk_serial_fast.h"', '#include "vk_img_fast.h"', '#include "vk_res_samp_fast.h"',
+            '#include "vk_reg_wb_fast.h"', '#include "vk_view_fast.h"', '#include "vk_view_vfix_fast.h"',
+            '#include "vk_canvas_fast.h"',
+            'uint64_t vk_treg_revision(void) { return 0; }',
+            'uint64_t vk_span_gen(void) { return 0; }',
+            'enum { TID_GEN_N = 1 << 20 };',
+            'static int wb_tile_match(const tex_t *t) { (void)t; return 0; }',
+            'static int serial_fast_on(void) { return 0; }',
+        ]) + '\n'
     code += section(resources, 'typedef struct tex_generation', 'static _Atomic uint64_t g_native_extent')
     code += RESOURCE_AFTER_TYPES
+    if has_fast:
+        code += 'static int tex_mirrored_dirty(vk_tex *x) { return x && (!nvn_dirty_tracked(x->t.mem, x->t.L.size) || nvn_dirty_since(x->t.mem, x->t.L.size, x->stamp)); }\n'
     code += section(resources, 'typedef struct { VkImage img; vk_alloc mem; view_ent *views;', '/* The game finalises textures')
-    code += function(resources, 'retire_bview')
+    if has_fast:
+        code += 'static _Atomic uint64_t g_tbv_evict_gen = 1;\nstatic __thread totk_tbuf_memo4 *T_tbuf_memo;\nstatic totk_tb_tracker_t g_tb_tracker;\n'
     if 'static void shared_image_idle(' in resources:
         code += function(resources, 'shared_image_idle')
-    for name in ('vk_res_buffer_released', 'stor_key_of', 'tex_mirrored', 'image_layers',
-                 'img_create_ex', 'img_create', 'tex_drop_locked', 'tex_get_inner', 'vk_tex_get',
-                 'vk_tex_pool_gone', 'tbuf_by_id'):
+    code += function(resources, 'retire_bview')
+    fns = ['vk_res_buffer_released', 'stor_key_of', 'tex_mirrored', 'image_layers',
+           'img_create_ex', 'img_create', 'tex_drop_locked']
+    if has_fast:
+        fns += ['tex_serial_memo_put_locked', 'tex_realize_locked']
+    fns += ['tex_get_inner', 'vk_tex_get', 'vk_tex_pool_gone']
+    for name in fns:
         code += function(resources, name)
+    if has_fast:
+        code += section(resources, 'static inline uint64_t tbuf_epoch_now(', 'static VkBufferView tbuf_by_id(')
+    code += function(resources, 'tbuf_by_id')
     code += section(pools, 'enum { K_OWN = 1', 'typedef struct { uintptr_t va, end; pool_ent *owner;')
     code += RESOURCE_MAIN
     for name in ('own_containing', 'own_overlapping', 'pool_insert', 'add_range',
@@ -404,6 +427,7 @@ def pacing_probe():
 enum { MFX_OFF,MFX_HALF,MFX_30,MFX_MAX };
 #define UNCAPPED_HZ 120
 typedef struct { int interval; } win_t;
+static int g_hz_explicit;
 static int g_uncapped,g_paced_hz,g_hz=-1,g_display_mode;
 static int g_use_guest_ticks;
 static int g_uncapped_display_lock, g_uncapped_display_slots, g_uncapped_display_margin;

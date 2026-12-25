@@ -181,7 +181,7 @@ static jclass JNICALL find_class(JNIEnv *env, const char *name) {
 }
 static void JNICALL exception_clear(JNIEnv *env) { (void)env; }
 static jint JNICALL register_methods(JNIEnv *env, jclass cls, const JNINativeMethod *methods, jint count) {
-    (void)env; (void)cls; assert(count == 12);
+    (void)env; (void)cls; assert(count == 24);
     for (jint i = 0; i < count; i++) {
         if (!strcmp(methods[i].name, "nativeEnabled")) enabled_fn = methods[i].fnPtr;
         else if (!strcmp(methods[i].name, "nativeCoverEnabled")) cover_enabled_fn = methods[i].fnPtr;
@@ -213,7 +213,7 @@ static jint JNICALL register_methods(JNIEnv *env, jclass cls, const JNINativeMet
             assert(!strcmp(methods[i].signature, "(I)V"));
             page_fn = methods[i].fnPtr;
         }
-        else assert(0);
+        else if (strncmp(methods[i].name, "warriors", 8) && strncmp(methods[i].name, "overlay", 7)) assert(0);
     }
     return 0;
 }

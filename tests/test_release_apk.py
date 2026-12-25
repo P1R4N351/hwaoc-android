@@ -205,9 +205,13 @@ class AuditTests(unittest.TestCase):
         self.assertIn(('https://github.com/igawa6/eden-duo', '9ebc508f2ccf938487217857918a82f42c9c0304'), fetched)
         fork = [u for u, _ in fetched if 'eden-duo-companions' in u]
         self.assertEqual(fork, ['https://github.com/P1R4N351/eden-duo-companions'])
-        self.assertTrue(any(c[:3] == ['git', 'ls-remote', '--heads'] and c[-1] == 'totk-companion' for c in calls))
+        import re
+        m = re.search(r'eden-duo-companions\s+branch\s+(\S+)', notice)
+        self.assertIsNotNone(m, notice)
+        branch = m.group(1)
+        self.assertTrue(any(c[:3] == ['git', 'ls-remote', '--heads'] and c[-1] == branch for c in calls))
         self.assertTrue(any('eden-duo-companions: commit' in p and 'cannot be fetched' in p for p in problems), problems)
-        self.assertTrue(any('no branch totk-companion' in p for p in problems), problems)
+        self.assertTrue(any(f'no branch {branch}' in p for p in problems), problems)
         self.assertEqual(len(problems), 2, problems)
         dev = apk(self.dir / 'dev.apk', self.notices(repository=None))
         self.assertIn('names no repository', release.check_source(dev)[0])

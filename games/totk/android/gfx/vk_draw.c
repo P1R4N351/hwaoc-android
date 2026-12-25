@@ -4047,34 +4047,15 @@ static void pipe_key_fill(pipe_key *k, const vk_state *state, vk_shader *vs, vk_
 }
 #define ZERO_BINDING 16   /* a zero vertex buffer for attributes the shader reads but the game left unset */
 /* the pipeline of a key; flags VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the pipeline cache alone */
-static VkResult pipe_create_kind(const pipe_key *k, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipeline *out, uint64_t frame, int synchronous, int part) {
-    vk_shader *vs = k->vs, *fs = k->fs; VkPipeline p = VK_NULL_HANDLE;
-    VkShaderModule vertex = vk_vs_module_for(vs, fs, !(flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT));
-    if (!vertex) { *out = VK_NULL_HANDLE; return VK_PIPELINE_COMPILE_REQUIRED; }
-    VkPipelineShaderStageCreateInfo st[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vertex, .pName = "main"},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs ? fs->mod : VK_NULL_HANDLE, .pName = "main"}};
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = vs->required_subgroup_size},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = fs ? fs->required_subgroup_size : 0}};
-    if (vs->required_subgroup_size) st[0].pNext = &subgroup[0];
-    if (fs && fs->required_subgroup_size) st[1].pNext = &subgroup[1];
-    /* depth the fragment shader writes gets the same DEPTH16 nudge as rasterized depth (see d16tie_on) */
-    float d16spec = D16_NUDGE_UNITS / 65535.0f; VkSpecializationMapEntry sme = {D16_SPEC_ID, 0, 4}; VkSpecializationInfo spi = {1, &sme, 4, &d16spec};
-    if (fs && fs->depth_spec && k->dfmt == VK_FORMAT_D16_UNORM && d16tie_on()) st[1].pSpecializationInfo = &spi;
-    VkVertexInputBindingDescription bd[17]; VkVertexInputAttributeDescription ad[32]; VkVertexInputBindingDivisorDescriptionEXT dd[16];
-    uint32_t nb = 0, na = 0, nd = 0, used_streams = 0; int zero_used = 0;
-    for (int a = 0; a < 32; a++) if (vs->vin_mask >> a & 1) {
-        VkFormat vf = a < 16 && k->attr[a].fmt ? vk_vertex_fmt((int)k->attr[a].fmt) : VK_FORMAT_UNDEFINED;
-        if (a < 16 && k->attr[a].fmt && !vf) RED(8, "vertex attribute format %#x has no Vulkan format", k->attr[a].fmt);
-        if (!vf) {
-            int cls = vs->vin_class[a];
-            ad[na++] = (VkVertexInputAttributeDescription){(uint32_t)a, ZERO_BINDING, cls == 1 ? VK_FORMAT_R32G32B32A32_UINT : cls == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT, 0};
-            zero_used = 1; continue;
-        }
-        uint32_t s = k->attr[a].stream & 15;
-        ad[na++] = (VkVertexInputAttributeDescription){(uint32_t)a, s, vf, k->attr[a].offset};
-        used_streams |= 1u << s;
+static inline void pipe_vin_emit_attr(const pipe_key *k, const vk_shader *vs, int a,
+                                      VkVertexInputAttributeDescription *ad, uint32_t *na,
+                                      uint32_t *used_streams, int *zero_used) {
+    VkFormat vf = a < 16 && k->attr[a].fmt ? vk_vertex_fmt((int)k->attr[a].fmt) : VK_FORMAT_UNDEFINED;
+    if (a < 16 && k->attr[a].fmt && !vf) RED(8, "vertex attribute format %#x has no Vulkan format", k->attr[a].fmt);
+    if (!vf) {
+        int cls = vs->vin_class[a];
+        ad[(*na)++] = (VkVertexInputAttributeDescription){(uint32_t)a, ZERO_BINDING, cls == 1 ? VK_FORMAT_R32G32B32A32_UINT : cls == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+        *zero_used = 1; return;
     }
     uint32_t s = k->attr[a].stream & 15;
     ad[(*na)++] = (VkVertexInputAttributeDescription){(uint32_t)a, s, vf, k->attr[a].offset};
@@ -4154,7 +4135,10 @@ static void pipe_create_subset(int part, VkGraphicsPipelineCreateInfo *ci, VkPip
 }
 static VkResult pipe_create_kind(const pipe_key *k, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipeline *out, uint64_t frame, int synchronous, int part) {
     vk_shader *vs = k->vs, *fs = k->fs; VkPipeline p = VK_NULL_HANDLE;
-    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vk_vs_module_for(vs, fs), .pName = "main"},
+    VkShaderModule vertex = vk_vs_module_for(vs, fs, !(flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT));
+    if (!vertex) { *out = VK_NULL_HANDLE; return VK_PIPELINE_COMPILE_REQUIRED; }
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vertex, .pName = "main"},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs ? fs->mod : VK_NULL_HANDLE, .pName = "main"}};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = vs->required_subgroup_size},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = fs ? fs->required_subgroup_size : 0}};
@@ -5394,12 +5378,20 @@ static VkDescriptorSet dsc_resolve(vk_shader *sh, dinfo *info, size_t total, uin
     VkDescriptorSet set = vk_alloc_set(sh->dsl);
     static VkWriteDescriptorSet *w; static size_t capw;
     if ((size_t)sh->nb > capw) { capw = (size_t)sh->nb + 16; w = realloc(w, capw * sizeof *w); }
+    uint32_t nw = 0;
     for (int i = 0, kk = 0; i < sh->nb; i++) {
         const vk_bind *b = &sh->b[i]; dinfo *in = &info[kk]; kk += b->count;
-        w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = b->binding, .descriptorCount = b->count, .descriptorType = (VkDescriptorType)b->dtype,
-            .pBufferInfo = &in->b, .pImageInfo = &in->i, .pTexelBufferView = &in->t};
+        if (b->count == 1) {
+            w[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet=set,.dstBinding=b->binding,.descriptorCount=1,.descriptorType=(VkDescriptorType)b->dtype,
+                .pBufferInfo=&in->b,.pImageInfo=&in->i,.pTexelBufferView=&in->t};
+        } else for (uint32_t first=0;first<b->count;first+=DINFO_BATCH) {
+            dinfo_scratch scratch;
+            VkWriteDescriptorSet write=dinfo_write(set,b,in,first,&scratch);
+            vkUpdateDescriptorSets(V.dev,1,&write,0,NULL);
+        }
     }
-    vkUpdateDescriptorSets(V.dev, (uint32_t)sh->nb, w, 0, NULL);
+    if (nw) vkUpdateDescriptorSets(V.dev,nw,w,0,NULL);
     g_dsc[slot].sub = sub; g_dsc[slot].hash[0] = h[0]; g_dsc[slot].hash[1] = h[1]; g_dsc[slot].dsl = sh->dsl; g_dsc[slot].n = total; g_dsc[slot].set = set;
     g_stat_sets_new++;
     return set;
@@ -5513,30 +5505,7 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
     }
     uint64_t sub = vk_submit_serial();
     static int dsoff = -1; if (dsoff < 0) dsoff = vk_off("ds");
-    if (!dsoff && g_dsc[slot].sub == sub && g_dsc[slot].hash[0] == h[0] && g_dsc[slot].hash[1] == h[1] && g_dsc[slot].dsl == sh->dsl && g_dsc[slot].n == total) {
-        set = g_dsc[slot].set; g_stat_sets_reused++;
-    } else {
-        set = vk_alloc_set(sh->dsl);
-        /* Writes are only consumed on a cache miss; hits need only the resolved infos (also used by pass dumps). */
-        static VkWriteDescriptorSet *w; static size_t capw;
-        if ((size_t)sh->nb > capw) { capw = (size_t)sh->nb + 16; w = realloc(w, capw * sizeof *w); }
-        uint32_t nw=0;
-        for (int i = 0, kk = 0; i < sh->nb; i++) {
-            const vk_bind *b = &sh->b[i]; dinfo *in = &info[kk]; kk += b->count;
-            if (b->count == 1) {
-                w[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet=set,.dstBinding=b->binding,.descriptorCount=1,.descriptorType=(VkDescriptorType)b->dtype,
-                    .pBufferInfo=&in->b,.pImageInfo=&in->i,.pTexelBufferView=&in->t};
-            } else for (uint32_t first=0;first<b->count;first+=DINFO_BATCH) {
-                dinfo_scratch scratch;
-                VkWriteDescriptorSet write=dinfo_write(set,b,in,first,&scratch);
-                vkUpdateDescriptorSets(V.dev,1,&write,0,NULL);
-            }
-        }
-        if (nw) vkUpdateDescriptorSets(V.dev,nw,w,0,NULL);
-        g_dsc[slot].sub = sub; g_dsc[slot].hash[0] = h[0]; g_dsc[slot].hash[1] = h[1]; g_dsc[slot].dsl = sh->dsl; g_dsc[slot].n = total; g_dsc[slot].set = set;
-        g_stat_sets_new++;
-    }
+    VkDescriptorSet set = dsc_resolve(sh, info, total, sub, dsoff);
     if (vk_fg_extract_active && FGX.record && set_index < 2) {
         VkDescriptorSet replay_set = set;
         if (replay_source) {

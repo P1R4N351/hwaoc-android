@@ -420,14 +420,23 @@ static void retire_img(vk_img *im) {
     for (unsigned j=0;j<3;j++) if (im->scene_aa[j]) retire_img(im->scene_aa[j]);
     retire((retired_t){.img = im->img, .mem = im->mem, .views = im->views, .nviews = im->nviews, .host = im});
 }
+static _Atomic uint64_t g_tbv_evict_gen = 1;
+static __thread totk_tbuf_memo4 *T_tbuf_memo;
+static totk_tb_tracker_t g_tb_tracker;
 /* A detached shared image has no cache owner. Its last texture/write-back owner
    retires it through the same submission fence as any other image. */
 static void shared_image_idle(vk_img *im) {
     if (im->refs || im->wbrefs) return;
     if (im->storage_gone) retire_img(im);
-    else im->idle_sub = vk_submit_serial();
+    else { im->idle_sub = vk_submit_serial(); totk_idle_shared_note(&g_idle_shared, im->idle_sub); }
 }
-static void retire_bview(VkBufferView bv, VkBuffer buffer) { if (bv) retire((retired_t){.bv = bv, .bv_buffer = buffer}); }
+static void retire_bview(VkBufferView bv, VkBuffer buffer) {
+    if (bv) {
+        if (buffer) totk_tb_note_add(&g_tb_tracker, (uint64_t)(uintptr_t)buffer);
+        atomic_fetch_add_explicit(&g_tbv_evict_gen, 1, memory_order_release);
+        retire((retired_t){.bv = bv, .bv_buffer = buffer});
+    }
+}
 static void retire_host(void *p) { if (p) retire((retired_t){.host = p}); }
 /* Caller has retired every recording/GPU use of this arena buffer. Cached
    texel views must not survive its destruction or the lag-off cutover. */
@@ -866,54 +875,29 @@ static void tex_drop_locked(vk_tex *x) {
     }
     retire_host(x);
 }
-static vk_tex *tex_get_inner(const tex_t *t) {
-    if (!t || !t->serial) return NULL;
-    pthread_mutex_lock(&g_tex_mu);
-    vk_tex *x = nvn_hm_get(&g_by_serial, &t->serial);
-    uint64_t sub = vk_submit_serial();
-    if (x && x->im && x->mirrored && !x->im->gpu_written && x->csub != sub) {   /* once per submission: changed since the upload? */
-        x->csub = sub;
-        stor_key k; vk_img *g = NULL;
-        if (mirshare_on() && stor_key_of(t, &k) && (g = nvn_hm_get(&g_by_storage, &k)) && g != x->im && g->gpu_written) {
-            retire_img(x->im); x->im = g; g->refs++; __atomic_store_n(&x->mirrored, 0, __ATOMIC_RELAXED); g_stat_switched++;   /* the GPU renders this storage now */
-            tex_stamp_bump(&x->identity);
-            texcopy_resource("switch", x);
-        } else if (!nvn_dirty_tracked(t->mem, t->L.size) || nvn_dirty_since(t->mem, t->L.size, x->stamp)) {
-            texcopy_resource("reupload", x); upload(x); g_stat_reuploads++;
-        }
-    }
-    /* TOTK_VK_TEX_MEMO: whatever this submission needs for x (above) is done; memo hits on mirrored textures wait for it. */
-    if (x && vk_tex_memo_on() && atomic_load_explicit(&x->memo_sub, memory_order_relaxed) != sub)
-        atomic_store_explicit(&x->memo_sub, sub, memory_order_release);
-    int retrying = 0;
-    if (x && !x->im && t->d.target != 10 && x->retry_sub && sub >= x->retry_sub) {
-        if (g_image_retry_sub != sub) { g_image_retry_sub=sub; g_image_retry_count=0; }
-        if (g_image_retry_count < IMAGE_RETRIES_PER_SUB) {
-            g_image_retry_count++; retrying=1; g_stat_image_retries++;
-            if (g_stat_image_retries <= 16)
-                LOGV("[image-retry] attempt=%llu sub=%llu serial=%llu (cap %u/sub, delay <=%u submissions)",
-                    (unsigned long long)g_stat_image_retries,(unsigned long long)sub,
-                    (unsigned long long)t->serial,IMAGE_RETRIES_PER_SUB,1u<<IMAGE_RETRY_SHIFT_MAX);
-            tex_stamp_bump(&x->identity); tex_epoch_bump();
-        }
-    }
-    if (x && !retrying) { pthread_mutex_unlock(&g_tex_mu); return x->im || x->tbv ? x : NULL; }
+static inline void tex_serial_memo_put_locked(uint64_t serial, uint64_t sub, const vk_tex *x) {
+    if (!T_tex_serial_memo) T_tex_serial_memo = calloc(1, sizeof *T_tex_serial_memo);
+    if (!T_tex_serial_memo || !x || (!x->im && !x->tbv)) return;
+    uint8_t non_mir = (uint8_t)(!x->mirrored || (x->im && x->im->gpu_written));
+    totk_tex_serial_memo4_put(T_tex_serial_memo, serial, atomic_load_explicit(&g_tex_serial_gen, memory_order_relaxed), sub, non_mir, (uint64_t)(uintptr_t)x);
+}
+static vk_tex *tex_realize_locked(const tex_t *t, vk_tex *x, uint64_t sub, int retrying) {
     if (!x) {
         x = calloc(1, sizeof *x); x->serial = t->serial; x->t = *t; x->csub = sub; atomic_init(&x->memo_sub, sub);
         x->identity = tex_stamp_new();
         if (vk_canvas_on) x->canvas_window = nvn_hm_get(&g_window_serials, &t->serial) != NULL;
         nvn_hm_put(&g_by_serial, &t->serial, x);
-        if (t->d.target == 10) { pthread_mutex_unlock(&g_tex_mu); return x; }   /* buffer textures: vk_tbuf_by_id */
-        x->mirrored = x->cpu_pool = tex_mirrored(t);
+        if (t->d.target == 10) return x;
+        x->mirrored = x->cpu_pool = tex_mirrored(t); x->wb_track = (uint8_t)(x->cpu_pool || wb_tile_match(t));
     }
-    x->retry_sub=0;
+    x->retry_sub = 0;
     stor_key k;
     if (x->mirrored && mirshare_on() && stor_key_of(t, &k)) {
         vk_img *g = nvn_hm_get(&g_by_storage, &k);
         if (g && g->gpu_written) {
             x->mirrored = 0; g->refs++; x->im = g; g_stat_shared_hits++;
             if (retrying) g_stat_image_retry_ok++;
-            texcopy_resource("realize-shared-gpu-hit", x); pthread_mutex_unlock(&g_tex_mu); return x;
+            texcopy_resource("realize-shared-gpu-hit", x); return x;
         }
     }
     if (!x->mirrored && stor_key_of(t, &k)) {
@@ -935,11 +919,10 @@ static vk_tex *tex_get_inner(const tex_t *t) {
         if (x->im && x->mirrored) { upload(x); g_stat_uploads++; }
     }
     if (!x->im && image_memory_failure(g_img_failure)) {
-        x->retry_sub=sub+(1ull<<x->retry_shift);
+        x->retry_sub = sub + (1ull << x->retry_shift);
         if (x->retry_shift < IMAGE_RETRY_SHIFT_MAX) x->retry_shift++;
     }
     if (x->im && retrying) g_stat_image_retry_ok++;
-    pthread_mutex_unlock(&g_tex_mu);
     return x->im ? x : NULL;
 }
 static vk_tex *tex_get_inner(const tex_t *t) {
@@ -967,7 +950,19 @@ static vk_tex *tex_get_inner(const tex_t *t) {
     }
     if (x && vk_tex_memo_on() && atomic_load_explicit(&x->memo_sub, memory_order_relaxed) != sub)
         atomic_store_explicit(&x->memo_sub, sub, memory_order_release);
-    vk_tex *ret = x ? ((x->im || x->tbv) ? x : NULL) : tex_create_locked(t, sub);
+    int retrying = 0;
+    if (x && !x->im && t->d.target != 10 && x->retry_sub && sub >= x->retry_sub) {
+        if (g_image_retry_sub != sub) { g_image_retry_sub = sub; g_image_retry_count = 0; }
+        if (g_image_retry_count < IMAGE_RETRIES_PER_SUB) {
+            g_image_retry_count++; retrying = 1; g_stat_image_retries++;
+            if (g_stat_image_retries <= 16)
+                LOGV("[image-retry] attempt=%llu sub=%llu serial=%llu (cap %u/sub, delay <=%u submissions)",
+                    (unsigned long long)g_stat_image_retries, (unsigned long long)sub,
+                    (unsigned long long)t->serial, IMAGE_RETRIES_PER_SUB, 1u << IMAGE_RETRY_SHIFT_MAX);
+            tex_stamp_bump(&x->identity); tex_epoch_bump();
+        }
+    }
+    vk_tex *ret = (x && !retrying) ? ((x->im || x->tbv) ? x : NULL) : tex_realize_locked(t, x, sub, retrying);
     if (fast && ret) tex_serial_memo_put_locked(t->serial, sub, ret);
     pthread_mutex_unlock(&g_tex_mu);
     return ret;
