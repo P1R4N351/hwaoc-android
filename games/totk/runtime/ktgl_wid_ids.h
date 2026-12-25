@@ -18,6 +18,9 @@ enum {
     KTGL_WID_KO_COUNT     = 13,
     KTGL_WID_ITEMS        = 14,
     KTGL_WID_COUNT        = 15,
+    /* AoI-only subparts inherit the minimap destination, outside the override table. */
+    KTGL_WID_MM_LABEL     = KTGL_WID_COUNT,
+    KTGL_WID_MM_LINK      = KTGL_WID_COUNT + 1,
     KTGL_WID_FLAG_BG      = 0x80
 };
 

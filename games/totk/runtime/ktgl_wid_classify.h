@@ -327,8 +327,11 @@ static inline uint8_t ktgl_match_menu(const char *n) {
         "special_ability_select_parts_znaigear", "trainingcenter", "narration",
         "event_parts", "title_", "ttl_parts", "divine", "kokuin", "dyeing",
         "korok", "locationname", "keyassign", "menu_parts_multiplay",
-        "worldmap_parts_multiplay", "allies", "tutorial", "icon_weaponskill"
+        "worldmap_parts_multiplay", "allies", "tutorial",
+        "hyrulemap", "hyrule_map", "battle_select", "stage_select",
+        "chapter_select", "quest_list", "quest_info", "win_quest", "parts_quest"
     };
+    if (strstr(n, "icon_weaponskill")) return KTGL_WID_MENU;
     if (!strncmp(n, "icon_", 5u) || !strncmp(n, "PIC_icon_", 9u)) return 0u;
     if (strstr(n, "btl_mask_carrying_item") || strstr(n, "menu_action_")
             || strstr(n, "menu_sync_") || strstr(n, "win_item_info")) return 0u;
@@ -336,6 +339,10 @@ static inline uint8_t ktgl_match_menu(const char *n) {
     const char *mp = strstr(n, "menu_");
     if (mp && !strstr(n, "icon_menu_")) return KTGL_WID_MENU;
     return 0u;
+}
+
+static inline int ktgl_flight_panel(const char *n) {
+    return strstr(n, "zonaugear_sky") || strstr(n, "keyguide_sky") || strstr(n, "znai_bullet");
 }
 
 static inline uint8_t ktgl_match_top_nonmenu(const char *n) {
@@ -359,6 +366,7 @@ static inline uint8_t ktgl_match_top_nonmenu(const char *n) {
     };
     if (ktgl_has_any(n, ks, sizeof ks / sizeof ks[0])) return KTGL_WID_SPEECH;
     if (strstr(n, "still_speech") && !strstr(n, "still_speech_scale")) return KTGL_WID_SPEECH;
+    if (ktgl_flight_panel(n) || !strcmp(n, "NULL_weak_chance")) return KTGL_WID_WORLD_MARKER;
     if (ktgl_has_any(n, kw, sizeof kw / sizeof kw[0])) return KTGL_WID_WORLD_MARKER;
     if (strstr(n, "guide_action") && !strstr(n, "joycon") && !strstr(n, "cmn_action")) {
         return KTGL_WID_WORLD_MARKER;
@@ -405,8 +413,8 @@ static inline uint8_t ktgl_match_bot_rest(const char *n) {
     static const char *const kbu[] = {
         "guide_cmn_action", "guide_action_joycon", "guide_item",
         "guide_icon_item", "item_cooltime", "db_cooltime",
-        "db_keyguide", "zonaugear_sky", "znai_bullet", "timelimit",
-        "action_cooltime", "keyguide_sky", "zonaugear_info", "zonaugear_exchange",
+        "db_keyguide", "timelimit",
+        "action_cooltime", "zonaugear_info", "zonaugear_exchange",
         "cmn_win_base_guide", "keyguide_flare_", "btl_parts_action_arrow",
         "btl_parts_action_x", "keyguide_longpress", "keyguide_mash",
         "tb_text_operation_"
@@ -476,15 +484,30 @@ static inline int ktgl_is_master_hud(const void *sl, const KtglAddrBounds *b) {
     return (sp + sm + sg + so + sk) >= 2;
 }
 
+static inline int ktgl_is_menu_pane_name(const char *nm) {
+    return !strstr(nm, "minimap") && !strstr(nm, "MINIMAP") && ktgl_match_menu(nm) != 0u;
+}
+
 static inline int ktgl_root_sl_has_menu(const void *root_sl, const KtglAddrBounds *b) {
     const void *root = ktgl_sl_root_pane(root_sl, b);
     uint8_t snap[KTGL_PANE_MIN_SIZE];
     if (!root || !ktgl_snap_pane(root, b, snap) || ktgl_is_master_hud(root_sl, b)) return 0;
-    const void *kids[KTGL_MAX_CHILDREN];
-    uint32_t lim = ktgl_snap_children(snap, b, kids);
-    for (uint32_t i = 0; i < lim; i++) {
-        char nm[96];
-        if (ktgl_pane_name(kids[i], b, nm, sizeof nm) && !strstr(nm, "minimap") && ktgl_match_menu(nm)) return 1;
+    char nm[96];
+    if (ktgl_snap_name(snap, b, nm, sizeof nm) && ktgl_is_menu_pane_name(nm)) return 1;
+    const void *stk[KTGL_MAX_SL_SCAN];
+    uint32_t sp = 0u, seen = 1u;
+    const void *k0[KTGL_MAX_CHILDREN];
+    uint32_t l0 = ktgl_snap_children(snap, b, k0);
+    for (uint32_t i = 0u; i < l0 && sp < KTGL_MAX_SL_SCAN; i++) stk[sp++] = k0[l0 - 1u - i];
+    for (uint32_t step = 0u; step < KTGL_MAX_SL_SCAN && sp > 0u && seen < KTGL_MAX_SL_SCAN; step++) {
+        const void *node = stk[--sp];
+        uint8_t child_snap[KTGL_PANE_MIN_SIZE];
+        if (!ktgl_snap_pane(node, b, child_snap)) continue;
+        seen++;
+        if (ktgl_snap_name(child_snap, b, nm, sizeof nm) && ktgl_is_menu_pane_name(nm)) return 1;
+        const void *kids[KTGL_MAX_CHILDREN];
+        uint32_t lk = ktgl_snap_children(child_snap, b, kids);
+        for (uint32_t j = 0u; j < lk && sp < KTGL_MAX_SL_SCAN; j++) stk[sp++] = kids[lk - 1u - j];
     }
     return 0;
 }
@@ -493,10 +516,12 @@ static inline void ktgl_scan_note_snap(
     const uint8_t snap[KTGL_PANE_MIN_SIZE], const KtglAddrBounds *b, uint32_t *mask) {
     char nm[96];
     if (!ktgl_snap_name(snap, b, nm, sizeof nm)) return;
-    uint8_t k = ktgl_match_menu(nm);
+    uint8_t k = ktgl_is_menu_pane_name(nm) ? KTGL_WID_MENU : 0u;
     if (!k) {
         uint8_t top = ktgl_match_top_nonmenu(nm);
         if (top == KTGL_WID_SPEECH) k = KTGL_WID_SPEECH;
+        /* Only a flight-specific sibling may claim the rest of a gear layout. */
+        if (ktgl_flight_panel(nm)) k = KTGL_WID_WORLD_MARKER;
     }
     if (!k) k = ktgl_match_bot_rest(nm);
     if (!k) k = ktgl_match_bot_left(nm);
@@ -525,12 +550,15 @@ static inline void ktgl_scan_node_children(
 
 static inline uint8_t ktgl_resolve_sl_mask(uint32_t mask) {
     static const uint8_t k_pri[] = {
-        KTGL_WID_OBJECTIVE, KTGL_WID_MINIMAP, KTGL_WID_ALLIES, KTGL_WID_ITEMS,
-        KTGL_WID_KO_COUNT, KTGL_WID_COMBO, KTGL_WID_BTN_GUIDE, KTGL_WID_HEARTS,
-        KTGL_WID_BATTERIES, KTGL_WID_GAUGE, KTGL_WID_LEFT_OTHER, KTGL_WID_SPEECH,
-        KTGL_WID_MENU
+        KTGL_WID_MENU, KTGL_WID_OBJECTIVE, KTGL_WID_MINIMAP, KTGL_WID_ALLIES,
+        KTGL_WID_ITEMS, KTGL_WID_KO_COUNT, KTGL_WID_COMBO, KTGL_WID_BTN_GUIDE,
+        KTGL_WID_HEARTS, KTGL_WID_BATTERIES, KTGL_WID_GAUGE, KTGL_WID_LEFT_OTHER,
+        KTGL_WID_SPEECH
     };
     if (!mask) return 0u;
+    const uint32_t gear = (1u << KTGL_WID_WORLD_MARKER) | (1u << KTGL_WID_BATTERIES)
+        | (1u << KTGL_WID_BTN_GUIDE) | (1u << KTGL_WID_LEFT_OTHER) | (1u << KTGL_WID_ITEMS);
+    if ((mask & (1u << KTGL_WID_WORLD_MARKER)) && !(mask & ~gear)) return KTGL_WID_WORLD_MARKER;
     for (size_t i = 0; i < sizeof k_pri / sizeof k_pri[0]; i++) {
         if (mask & (1u << k_pri[i])) return k_pri[i];
     }
@@ -545,6 +573,39 @@ static inline uint8_t ktgl_scan_owner_sl(const void *sl, const KtglAddrBounds *b
     ktgl_scan_node_children(snap, b, &mask);
     return ktgl_resolve_sl_mask(mask);
 }
+
+#ifdef KTGL_AOI_CALLOUT
+/* Generic WIN_base and message strings occur in unrelated menus. Require
+ * the captured message subtree with both a text child and a connector. */
+static inline uint8_t ktgl_aoi_callout(const uint8_t *leaf, const KtglAddrBounds *b) {
+    char name[96], parent[96];
+    uint8_t snap[KTGL_PANE_MIN_SIZE];
+    if (!ktgl_snap_name(leaf, b, name, sizeof name)) return 0;
+    int label = !strcmp(name, "WIN_base") || !strcmp(name, "WIN_flare")
+        || !strcmp(name, "TEXT24_content") || !strcmp(name, "PIC_ext_icon")
+        || !strcmp(name, "PIC_ext_still_face_000_00");
+    int line0 = !strcmp(name, "WIN_line0");
+    int line1 = !strcmp(name, "WIN_line1") || !strcmp(name, "WIN_line1_sh");
+    if (!label && !line0 && !line1) return 0;
+    const void *node = ktgl_snap_ptr(leaf, KTGL_PANE_OFF_PARENT);
+    for (int i = 0; i < (label ? 1 : line0 ? 2 : 3); ++i) {
+        if (!ktgl_snap_pane(node, b, snap) || !ktgl_snap_name(snap, b, parent, sizeof parent)) return 0;
+        const char *expected = line1 && i == 0 ? (!strcmp(name, "WIN_line1") ? "NULL_line1" : "NULL_line1_sh")
+            : (!label && i == line1) ? "NULL_line" : "NULL_msg";
+        if (strcmp(parent, expected)) return 0;
+        node = ktgl_snap_ptr(snap, KTGL_PANE_OFF_PARENT);
+    }
+    const void *kids[KTGL_MAX_CHILDREN];
+    uint32_t n = ktgl_snap_children(snap, b, kids);
+    int text = 0, link = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!ktgl_pane_name(kids[i], b, name, sizeof name)) continue;
+        text |= !strcmp(name, "TEXT24_content");
+        link |= !strcmp(name, "NULL_line");
+    }
+    return text && link ? (label ? KTGL_WID_MM_LABEL : KTGL_WID_MM_LINK) : 0;
+}
+#endif
 
 static inline uint8_t ktgl_classify_pane_snap(
     const void *pane, const uint8_t snap0[KTGL_PANE_MIN_SIZE], const KtglAddrBounds *b) {
@@ -561,7 +622,10 @@ static inline uint8_t ktgl_classify_pane_snap(
             uint8_t m = ktgl_match_menu(nm);
             if (!m) m = ktgl_match_top_nonmenu(nm);
             if (m) top_pri = ktgl_pick_top(top_pri, m);
-            uint8_t bw = ktgl_match_bot_rest(nm);
+            /* These captured containers identify their own descendants only.
+             * Do not use them as sibling hints in unrelated layouts. */
+            uint8_t bw = !strcmp(nm, "NULL_current_battery") ? KTGL_WID_BATTERIES
+                : !strcmp(nm, "NULL_lv_exp") ? KTGL_WID_KO_COUNT : ktgl_match_bot_rest(nm);
             if (!bw) bw = ktgl_match_bot_left(nm);
             if (bw == KTGL_WID_ALLIES) has_allies = 1u;
             if (!bot_wid && bw) bot_wid = bw;
@@ -569,10 +633,21 @@ static inline uint8_t ktgl_classify_pane_snap(
         }
         p = ktgl_snap_ptr(hsnap, KTGL_PANE_OFF_PARENT);
     }
-    if (top_pri == KTGL_WID_MENU || ktgl_root_sl_has_menu(root_sl, b)) return KTGL_WID_MENU;
+    if (top_pri == KTGL_WID_MENU || ktgl_root_sl_has_menu(root_sl, b)
+            || (pane_sl != root_sl && ktgl_root_sl_has_menu(pane_sl, b))) {
+        return KTGL_WID_MENU;
+    }
     if (top_pri) return top_pri;
+#ifdef KTGL_AOI_CALLOUT
+    uint8_t callout = ktgl_aoi_callout(snap0, b);
+    if (callout) return callout;
+#endif
     uint8_t fb = ktgl_scan_owner_sl(pane_sl, b);
     if (!fb && root_sl != pane_sl) fb = ktgl_scan_owner_sl(root_sl, b);
+    if (fb == KTGL_WID_MENU) return KTGL_WID_MENU;
+    if (fb == KTGL_WID_WORLD_MARKER && (!bot_wid || bot_wid == KTGL_WID_BATTERIES
+            || bot_wid == KTGL_WID_BTN_GUIDE || bot_wid == KTGL_WID_LEFT_OTHER
+            || bot_wid == KTGL_WID_ITEMS)) return fb;
     if (bot_wid == KTGL_WID_GAUGE && (has_allies || fb == KTGL_WID_ALLIES)) return KTGL_WID_ALLIES;
     if (bot_wid) return bot_wid;
     if (fb) return fb;
@@ -706,7 +781,9 @@ static inline int ktgl_classify_pane_cached(
     if (!ktgl_snap_pane(pane, b, snap)) return -1;
     KtglWidCacheEntry *e = NULL;
     if (cache) {
-        if (cache->epoch == 0u) cache->epoch = 1u;
+        uint32_t cur_ep = atomic_load_explicit(&g_ktgl_pg_epoch, memory_order_relaxed);
+        if (cur_ep == 0u) cur_ep = 1u;
+        cache->epoch = cur_ep;
         uint32_t idx = (uint32_t)((((uintptr_t)pane >> 4) * 2654435761u) & (KTGL_CACHE_SLOTS - 1u));
         e = &cache->slots[idx];
     }

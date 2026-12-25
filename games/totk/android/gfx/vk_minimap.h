@@ -78,6 +78,7 @@ static struct {
     int in_hud_pass, pass_opaque_fs, pass_modal, pass_dialog;
     int pass_mm_hit, pass_obj_hit, obj_bounds_init, pass_obj_icon, pass_obj_pill, pass_obj_text, cand_obj_text;
     int pass_lhud_any, pass_lhud_top, prev_lhud_top, nfp, fr_modal, pass_modal_late, mm_open, nwm_cur, nwm_prev;
+    int fr_menu_band, prev_fr_menu_band, fr_wid_seen, prev_fr_wid_seen;
     float fp[8][4], wm_cur[4][4], wm_prev[4][4];
     uint64_t cur_tex, ring_tex;
     float last_q[4]; int last_small;
@@ -378,7 +379,7 @@ static void vk_minimap_pass_begin(
     g_vk_mm.has_stencil_att = 1; g_vk_mm.stencil_view = sp->imageView; g_vk_mm.stencil_layout = sp->imageLayout;
     g_vk_mm.in_hud_pass = 1; g_vk_mm.pass_im = im; g_vk_mm.pass_w = w; g_vk_mm.pass_h = h;
     g_vk_mm.last_small = 0; g_vk_mm.cur_tex = 0u;
-    if (g_vk_mm.fr_modal) g_vk_mm.pass_modal = 1;
+    if (g_vk_mm.fr_modal || g_vk_mm.prev_fr_menu_band) g_vk_mm.pass_modal = 1;
     { const char *e = getenv("TOTK_VK_MM_TRACE"); int tn = e && *e ? atoi(e) : 0;
       g_vk_mm_tr.on = tn > 0 && (fr % (uint32_t)tn) == 0u; g_vk_mm_tr.valid = 0; }
 }
@@ -1020,6 +1021,21 @@ static void vk_minimap_trace_draw(const char *vsk, const char *fsk, vk_tex *t0, 
          g_vk_mm_tr.b_srgb, g_vk_mm_tr.b_drgb, g_vk_mm_tr.b_op, g_vk_mm_tr.b_sa, g_vk_mm_tr.b_da, g_vk_mm_tr.b_opa, (unsigned)g_vk_mm.hud_fmt, (unsigned)g_vk_mm_tr.wid);
 }
 
+static void vk_mm_clear_learned_state(void) {
+    vk_mm_rect zero = {0, 0, 0u, 0u};
+    g_vk_mm.mm_ttl = 0u; g_vk_mm.obj_ttl = 0u; g_vk_mm.lhud_ttl = 0u;
+    g_vk_mm.hit_mm = zero; g_vk_mm.hit_obj = zero; g_vk_mm.prev_hit_obj = zero;
+    g_vk_mm.learn_mm_w = 0u; g_vk_mm.learn_mm_h = 0u;
+    g_vk_mm.learn_mm_cx = 0; g_vk_mm.learn_mm_cy = 0; g_vk_mm.learn_mm_half = 0;
+    g_vk_mm.nwm_cur = 0; g_vk_mm.nwm_prev = 0;
+    g_vk_mm.pass_lhud_top = 0; g_vk_mm.prev_lhud_top = 0;
+}
+
+static void vk_mm_mark_modal_band(void) {
+    g_vk_mm.fr_modal = 1; g_vk_mm.pass_modal = 1; g_vk_mm.fr_menu_band = 1;
+    vk_mm_clear_learned_state();
+}
+
 static void vk_mm_note_pass_overlays(float w, float h, const float *mn, const float *mx, uint32_t st, uint32_t bl, int32_t cnt) {
     float bw = mx[0] - mn[0], bh = mx[1] - mn[1];
     float cx = (mn[0] + mx[0]) * 0.5f, cy = (mn[1] + mx[1]) * 0.5f;
@@ -1027,16 +1043,17 @@ static void vk_mm_note_pass_overlays(float w, float h, const float *mn, const fl
         && fabsf(mx[0] - w) <= 2.f && fabsf(mx[1] - h) <= 2.f;
     int menu_band = st == 0u && bl && cnt <= 12 && mn[0] <= 2.f && mx[0] >= w - 2.f
         && bh >= h * 0.04f && bh <= h * 0.12f && (mn[1] <= 2.f || mx[1] >= h - 2.f);
-    if (fs_dim || menu_band) {
+    if (menu_band) {
+        vk_mm_mark_modal_band();
+    } else if (fs_dim) {
         g_vk_mm.fr_modal = 1; g_vk_mm.pass_modal = 1;
-        g_vk_mm.mm_ttl = 0u; g_vk_mm.obj_ttl = 0u; g_vk_mm.lhud_ttl = 0u;
-        g_vk_mm.nwm_cur = 0; g_vk_mm.nwm_prev = 0; g_vk_mm.pass_lhud_top = 0; g_vk_mm.prev_lhud_top = 0;
+        vk_mm_clear_learned_state();
     }
     if (cnt >= 4 && bw >= w * 0.28f && bw <= w * 0.88f && bh >= h * 0.12f && bh <= h * 0.88f
             && fabsf(cx - w * 0.5f) < w * 0.16f && mn[1] < h * 0.66f && mx[1] > h * 0.20f) {
         // after HUD draws were captured in this pass, the panel stops capture of what follows it and no more
         if (g_vk_mm.pass_lhud_any || g_vk_mm.pass_mm_hit || g_vk_mm.pass_obj_hit) g_vk_mm.pass_modal_late = 1;
-        else g_vk_mm.pass_modal = 1;
+        else { g_vk_mm.fr_modal = 1; g_vk_mm.pass_modal = 1; }
     }
     if (cnt >= 4 && bw >= w * 0.34f && bw <= w * 0.88f && bh <= h * 0.45f && cy > h * 0.62f && fabsf(cx - w * 0.5f) < w * 0.18f)
         g_vk_mm.pass_dialog = 1;
@@ -1082,8 +1099,11 @@ static int vk_mm_tagged_mm(
     if (vk_mm_is_center_reset(mn, mx, w)) {
         if ((mx[0] - mn[0]) < 0.9f && (mx[1] - mn[1]) < 0.9f) {
             g_vk_mm_tr.cls = 'm';
-            g_vk_mm.skip_cur_draw = 1;
-            return 0;
+            if (vk_mm_cls_mode('m') != VK_MM_ON_FIRST) {
+                g_vk_mm.skip_cur_draw = 1;
+                return 0;
+            }
+            return vk_mm_switch_target(cb, 0);
         }
         return -1;
     }
@@ -1155,8 +1175,11 @@ static int vk_mm_tagged_lhud(VkCommandBuffer cb, int hb, const float *mn, const 
             || mx[1] < 0.f || mn[1] >= (float)base.h) return -1;
     if (g_vk_mm.cur_wid_bg) {
         g_vk_mm_tr.cls = 'l';
-        g_vk_mm.skip_cur_draw = 1;
-        return 0;
+        if (vk_mm_cls_mode('l') != VK_MM_ON_FIRST) {
+            g_vk_mm.skip_cur_draw = 1;
+            return 0;
+        }
+        return vk_mm_switch_target(cb, 0);
     }
     g_vk_mm_tr.cls = 'l';
     if (!g_vk_mm.pass_lhud_any || g_vk_mm.hit_lhud.w < base.w) g_vk_mm.hit_lhud = base;
@@ -1171,14 +1194,30 @@ static int vk_mm_tagged_lhud(VkCommandBuffer cb, int hb, const float *mn, const 
     return vk_mm_switch_target(cb, 1);
 }
 
+static void vk_mm_note_tagged_menu(
+    float w, float h, const float *mn, const float *mx, uint32_t stt, uint32_t bl, int32_t cnt) {
+    vk_mm_note_pass_overlays(w, h, mn, mx, stt, bl, cnt);
+    if (stt != 0u || cnt < 4) return;
+    float bw = mx[0] - mn[0], bh = mx[1] - mn[1];
+    int inset_band = bw >= w * 0.55f && bh >= h * 0.03f && bh <= h * 0.18f
+        && (mn[1] <= h * 0.12f || mx[1] >= h * 0.88f);
+    int menu_panel = bw >= w * 0.22f && bh >= h * 0.25f;
+    if (inset_band || menu_panel) vk_mm_mark_modal_band();
+}
+
 static int vk_mm_select_tagged(
     VkCommandBuffer cb, uint8_t wid, uint8_t dest, int32_t cnt, uint32_t stt,
     uint32_t c0_mask, uint32_t blend_en, int hb, const float *mn, const float *mx) {
     if (dest == KTGL_DEST_TOP) {
         if (hb && (c0_mask & 0xfu) != 0u && wid == KTGL_WID_MENU) {
-            vk_mm_note_pass_overlays((float)g_vk_mm.pass_w, (float)g_vk_mm.pass_h, mn, mx, stt, blend_en, cnt);
+            vk_mm_note_tagged_menu((float)g_vk_mm.pass_w, (float)g_vk_mm.pass_h, mn, mx, stt, blend_en, cnt);
         }
         g_vk_mm_tr.cls = g_vk_mm.pass_modal ? 'M' : '-';
+        return vk_mm_switch_target(cb, 0);
+    }
+    if (g_vk_mm.pass_opaque_fs || g_vk_mm.pass_modal || g_vk_mm.pass_modal_late
+            || (stt == 0u && (c0_mask & 0xfu) == 0u)) {
+        g_vk_mm_tr.cls = 'M';
         return vk_mm_switch_target(cb, 0);
     }
     if (dest == KTGL_DEST_HIDE) {
@@ -1197,8 +1236,13 @@ static int vk_mm_select_fallback(
     float w = (float)g_vk_mm.pass_w, h = (float)g_vk_mm.pass_h;
     float bw = mx[0] - mn[0], bh = mx[1] - mn[1];
     if ((c0_mask & 0xfu) != 0u) vk_mm_note_pass_overlays(w, h, mn, mx, stt, blend_en, cnt);
-    if (stt != 0u && (c0_mask & 0xfu) == 0u && cnt >= 4 && cnt <= 12) { g_vk_mm_tr.cls = 'S'; vk_mm_try_minimap(mn, mx); return vk_mm_mask_target(cb); }
-    if (g_vk_mm.pass_opaque_fs || g_vk_mm.pass_modal || g_vk_mm.pass_modal_late || (c0_mask & 0xfu) == 0u) { g_vk_mm_tr.cls = 'M'; return vk_mm_switch_target(cb, 0); }
+    if (g_vk_mm.pass_opaque_fs || g_vk_mm.pass_modal || g_vk_mm.pass_modal_late) {
+        g_vk_mm_tr.cls = 'M'; return vk_mm_switch_target(cb, 0);
+    }
+    if (stt != 0u && (c0_mask & 0xfu) == 0u && cnt >= 4 && cnt <= 12) {
+        g_vk_mm_tr.cls = 'S'; vk_mm_try_minimap(mn, mx); return vk_mm_mask_target(cb);
+    }
+    if ((c0_mask & 0xfu) == 0u) { g_vk_mm_tr.cls = 'M'; return vk_mm_switch_target(cb, 0); }
     int prev_small = g_vk_mm.last_small;
     float pq[4] = { g_vk_mm.last_q[0], g_vk_mm.last_q[1], g_vk_mm.last_q[2], g_vk_mm.last_q[3] };
     g_vk_mm.last_small = stt == 0u && cnt <= 6 && bw <= 8.f && bh <= 8.f;
@@ -1250,12 +1294,20 @@ static int vk_minimap_select_target(
         if (wid == g_vk_mm.stale_wid) wid = 0u;
         else g_vk_mm.stale_wid = 0u;
     }
+    if (wid != 0u) g_vk_mm.fr_wid_seen = 1;
     uint8_t dest = wid ? vk_mm_wid_dest(wid) : KTGL_DEST_FALLBACK;
     if (dest != KTGL_DEST_FALLBACK) {
         int rc = vk_mm_select_tagged(cb, wid, dest, cnt, dc->st, dc->c0_mask, dc->blend_en, hb, mn, mx);
         if (rc >= 0) return rc;
     }
     if (!hb) return vk_mm_switch_target(cb, 0);
+    if (wid == 0u && (g_vk_mm.fr_wid_seen || g_vk_mm.prev_fr_wid_seen)) {
+        if ((dc->c0_mask & 0xfu) != 0u) {
+            vk_mm_note_pass_overlays((float)g_vk_mm.pass_w, (float)g_vk_mm.pass_h, mn, mx, dc->st, dc->blend_en, cnt);
+        }
+        g_vk_mm_tr.cls = g_vk_mm.pass_modal ? 'M' : '-';
+        return vk_mm_switch_target(cb, 0);
+    }
     return vk_mm_select_fallback(cb, cnt, dc->st, dc->c0_mask, dc->blend_en, mn, mx);
 }
 
@@ -1438,13 +1490,27 @@ static void vk_minimap_present(void) {
         atomic_store_explicit(&g_vk_mm.ui_want, 0, memory_order_release);
         pthread_mutex_unlock(&g_vk_mm.mu);
     }
-    if (g_vk_mm.saw_mm_frame) g_vk_mm.mm_ttl = VK_MM_TTL; else if (g_vk_mm.mm_ttl > 0u) g_vk_mm.mm_ttl--;
-    if (g_vk_mm.saw_obj_frame) g_vk_mm.obj_ttl = VK_MM_TTL; else if (g_vk_mm.obj_ttl > 0u) g_vk_mm.obj_ttl--;
-    if (g_vk_mm.saw_lhud_frame) g_vk_mm.lhud_ttl = VK_MM_TTL; else if (g_vk_mm.lhud_ttl > 0u) g_vk_mm.lhud_ttl--;
+    if (g_vk_mm.saw_mm_frame) g_vk_mm.mm_ttl = VK_MM_TTL;
+    else if (g_vk_mm.mm_ttl > 0u) g_vk_mm.mm_ttl--;
+    if (!g_vk_mm.saw_mm_frame && g_vk_mm.mm_ttl == 0u) {
+        g_vk_mm.hit_mm = (vk_mm_rect){0, 0, 0u, 0u};
+        g_vk_mm.learn_mm_w = 0u; g_vk_mm.learn_mm_h = 0u;
+        g_vk_mm.learn_mm_cx = 0; g_vk_mm.learn_mm_cy = 0; g_vk_mm.learn_mm_half = 0;
+    }
+    if (g_vk_mm.saw_obj_frame) g_vk_mm.obj_ttl = VK_MM_TTL;
+    else if (g_vk_mm.obj_ttl > 0u) g_vk_mm.obj_ttl--;
+    if (!g_vk_mm.saw_obj_frame && g_vk_mm.obj_ttl == 0u) {
+        g_vk_mm.hit_obj = (vk_mm_rect){0, 0, 0u, 0u};
+        g_vk_mm.prev_hit_obj = (vk_mm_rect){0, 0, 0u, 0u};
+    }
+    if (g_vk_mm.saw_lhud_frame) g_vk_mm.lhud_ttl = VK_MM_TTL;
+    else if (g_vk_mm.lhud_ttl > 0u) g_vk_mm.lhud_ttl--;
     g_vk_mm.saw_mm_frame = 0; g_vk_mm.saw_obj_frame = 0; g_vk_mm.saw_lhud_frame = 0;
     memcpy(g_vk_mm.wm_prev, g_vk_mm.wm_cur, sizeof g_vk_mm.wm_prev);
     g_vk_mm.nwm_prev = g_vk_mm.nwm_cur; g_vk_mm.nwm_cur = 0;
     g_vk_mm.prev_lhud_top = g_vk_mm.pass_lhud_top; g_vk_mm.pass_lhud_top = 0;
+    g_vk_mm.prev_fr_menu_band = g_vk_mm.fr_menu_band; g_vk_mm.fr_menu_band = 0;
+    g_vk_mm.prev_fr_wid_seen = g_vk_mm.fr_wid_seen; g_vk_mm.fr_wid_seen = 0;
     g_vk_mm.stale_wid = 0u; g_vk_mm.cur_wid = 0u; g_vk_mm.cur_wid_bg = 0u;
 }
 
@@ -1564,7 +1630,7 @@ static int vk_mm_read_overlay_stream(
     pthread_mutex_lock(&g_vk_mm.mu);
     int active = (ttl > 0u || saw_frame || atomic_load_explicit(&st->pending_valid, memory_order_relaxed)) ? 1 : 0;
     int rslot = st->ready_slot;
-    uint32_t w = st->ready_w, h = st->ready_h, seq = st->seq;
+    uint32_t w = active ? st->ready_w : 0u, h = active ? st->ready_h : 0u, seq = st->seq;
     if (active && rslot >= 0 && rslot < VK_MM_SLOTS && st->slot[rslot].ptr && seq != client_seq
             && w > 0 && w <= max_w && h > 0 && h <= max_h) {
         size_t need = (size_t)w * h * 4u;
@@ -1624,5 +1690,9 @@ int vk_minimap_cycle(void) {
 void vk_minimap_enable(int on) {
     int v = on ? 1 : 0;
     atomic_store_explicit(&g_vk_mm.want_active, v, memory_order_release);
-    if (!v) { g_vk_mm.mm_ttl = 0u; g_vk_mm.obj_ttl = 0u; g_vk_mm.lhud_ttl = 0u; g_vk_mm.prev_hit_obj = (vk_mm_rect){0, 0, 0u, 0u}; g_vk_mm.nwm_cur = 0; g_vk_mm.nwm_prev = 0; g_vk_mm.pass_lhud_top = 0; g_vk_mm.prev_lhud_top = 0; }
+    if (!v) {
+        vk_mm_clear_learned_state();
+        g_vk_mm.fr_menu_band = 0; g_vk_mm.prev_fr_menu_band = 0;
+        g_vk_mm.fr_wid_seen = 0; g_vk_mm.prev_fr_wid_seen = 0;
+    }
 }

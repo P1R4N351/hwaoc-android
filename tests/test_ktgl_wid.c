@@ -673,6 +673,68 @@ static void test_page_cache_and_mprotect_guard(void) {
     assert(munmap(pg, 4096u) == 0);
 }
 
+static void test_worldmap_nested_menu_priority(void) {
+    _Alignas(16) uint8_t sl[0x380] = {0}, hm_sl[0x380] = {0}, gen_sl[0x380] = {0}, sub_sl[0x380] = {0};
+    uintptr_t vt = 0x20000ULL;
+    SynPane r_p, d_all, d_wmap, w_q, mis, dst, kg, hrt, pic, hm_r, hm_all, hm_b, hm_map;
+    SynPane gen_r, sub_r, sub_wmap, sub_mis, ws1, ws2;
+    const void *rp = &r_p, *hrp = &hm_r, *grp = &gen_r, *srp = &sub_r;
+    memcpy(sl, &vt, sizeof vt); memcpy(sl + KTGL_SL_OFF_ROOT_PANE, &rp, sizeof rp);
+    memcpy(hm_sl, &vt, sizeof vt); memcpy(hm_sl + KTGL_SL_OFF_ROOT_PANE, &hrp, sizeof hrp);
+    memcpy(gen_sl, &vt, sizeof vt); memcpy(gen_sl + KTGL_SL_OFF_ROOT_PANE, &grp, sizeof grp);
+    memcpy(sub_sl, &vt, sizeof vt); memcpy(sub_sl + KTGL_SL_OFF_ROOT_PANE, &srp, sizeof srp);
+    syn_init(&r_p, "NULL_root", NULL, sl);
+    syn_init(&d_all, "NULL_all", &r_p, sl);
+    syn_init(&d_wmap, "NULL_wmap_group", &d_all, sl);
+    syn_init(&w_q, "wmap_quest_list", &d_wmap, sl);
+    syn_init(&mis, "TEXT22_mission", &d_all, sl);
+    syn_init(&dst, "btl_icon_marker_destination", &d_all, sl);
+    syn_init(&kg, "db_keyguide", &d_all, sl);
+    syn_init(&hrt, "common_parts_heart_00", &d_all, sl);
+    syn_init(&pic, "PIC_icon_quest_01", &d_all, sl);
+    syn_add_child(&r_p, &d_all); syn_add_child(&d_all, &d_wmap); syn_add_child(&d_wmap, &w_q);
+    syn_add_child(&d_all, &mis); syn_add_child(&d_all, &dst); syn_add_child(&d_all, &kg);
+    syn_add_child(&d_all, &hrt); syn_add_child(&d_all, &pic);
+    assert(ktgl_classify_pane(&mis, &g_tb) == KTGL_WID_MENU);
+    assert(ktgl_classify_pane(&dst, &g_tb) == KTGL_WID_MENU);
+    assert(ktgl_classify_pane(&kg, &g_tb) == KTGL_WID_MENU);
+    assert(ktgl_classify_pane(&hrt, &g_tb) == KTGL_WID_MENU);
+    assert(ktgl_classify_pane(&pic, &g_tb) == KTGL_WID_MENU);
+    syn_init(&hm_r, "NULL_root", NULL, hm_sl); syn_init(&hm_all, "NULL_all", &hm_r, hm_sl);
+    syn_init(&hm_b, "hyrulemap_base", &hm_all, hm_sl); syn_init(&hm_map, "btl_icon_map", &hm_all, hm_sl);
+    syn_add_child(&hm_r, &hm_all); syn_add_child(&hm_all, &hm_b); syn_add_child(&hm_all, &hm_map);
+    assert(ktgl_classify_pane(&hm_map, &g_tb) == KTGL_WID_MENU);
+    syn_init(&gen_r, "NULL_root", NULL, gen_sl); syn_init(&sub_r, "NULL_sub", &gen_r, sub_sl);
+    syn_init(&sub_wmap, "wmap_main", &sub_r, sub_sl); syn_init(&sub_mis, "TEXT22_mission", &sub_r, sub_sl);
+    syn_add_child(&gen_r, &sub_r); syn_add_child(&sub_r, &sub_wmap); syn_add_child(&sub_r, &sub_mis);
+    assert(ktgl_classify_pane(&sub_mis, &g_tb) == KTGL_WID_MENU);
+    syn_init(&ws1, "icon_weaponskill", NULL, NULL); syn_init(&ws2, "PIC_icon_weaponskill", NULL, NULL);
+    assert(ktgl_classify_pane(&ws1, &g_tb) == KTGL_WID_MENU && ktgl_classify_pane(&ws2, &g_tb) == KTGL_WID_MENU);
+}
+
+static void test_cache_epoch_invalidation(void) {
+    uint8_t sl[0x380] = {0};
+    SynPane r_p, d_all, ch, mis;
+    uintptr_t vt = 0x20000ULL;
+    const void *rp = &r_p;
+    memcpy(sl, &vt, sizeof vt);
+    memcpy(sl + KTGL_SL_OFF_ROOT_PANE, &rp, sizeof rp);
+    syn_init(&r_p, "NULL_root", NULL, sl);
+    syn_init(&d_all, "NULL_all", &r_p, sl);
+    syn_init(&ch, "battle_bg", &d_all, sl);
+    syn_init(&mis, "TEXT22_mission", &d_all, sl);
+    syn_add_child(&r_p, &d_all);
+    syn_add_child(&d_all, &ch);
+    syn_add_child(&d_all, &mis);
+    KtglWidCache cache = {0};
+    assert(ktgl_classify_pane_cached(&mis, &g_tb, &cache) == KTGL_WID_OBJECTIVE);
+    const char *hm_name = "hyrulemap_base";
+    memcpy(ch.raw + KTGL_PANE_OFF_NAME, &hm_name, sizeof hm_name);
+    assert(ktgl_classify_pane_cached(&mis, &g_tb, &cache) == KTGL_WID_OBJECTIVE);
+    (void)ktgl_pg_bump_epoch();
+    assert(ktgl_classify_pane_cached(&mis, &g_tb, &cache) == KTGL_WID_MENU);
+}
+
 int main(void) {
     test_prot_none_guard();
     test_all_widget_classes();
@@ -689,6 +751,8 @@ int main(void) {
     test_snap_map_rr_eviction();
     test_world_wheel_and_zero_non_evict();
     test_page_cache_and_mprotect_guard();
+    test_worldmap_nested_menu_priority();
+    test_cache_epoch_invalidation();
     printf("ktgl_wid_classify: PASS\n");
     return 0;
 }
