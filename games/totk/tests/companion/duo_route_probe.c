@@ -55,6 +55,11 @@ void runtime_android_present_transform_hint(uint64_t epoch, int hint) { (void)ep
 void runtime_android_text_done(JNIEnv *env, jclass cls, jlong serial, jbyteArray utf8) { (void)env; (void)cls; (void)serial; (void)utf8; }
 void runtime_android_game_focus(JNIEnv *env, jclass cls, jboolean focused, jboolean single) { (void)env; (void)cls; (void)focused; (void)single; }
 void runtime_android_game_input_focus(JNIEnv *env, jclass cls, jboolean top) { (void)env; (void)cls; (void)top; }
+
+jstring runtime_android_boot_progress(JNIEnv *env, jclass cls, jlongArray counts) { (void)env; (void)cls; (void)counts; return NULL; }
+void runtime_android_game_display_paused(JNIEnv *env, jclass cls, jboolean paused) { (void)env; (void)cls; (void)paused; }
+jboolean runtime_android_game_display_pause_enabled(JNIEnv *env, jclass cls) { (void)env; (void)cls; return JNI_FALSE; }
+void runtime_android_game_display_decision(JNIEnv *env, jclass cls, int owner, int external, int decision) { (void)env; (void)cls; (void)owner; (void)external; (void)decision; }
 void runtime_android_motion(JNIEnv *env, jclass cls, jfloat ax, jfloat ay, jfloat az, jfloat gx, jfloat gy, jfloat gz) {
     (void)env; (void)cls; (void)ax; (void)ay; (void)az; (void)gx; (void)gy; (void)gz;
 }

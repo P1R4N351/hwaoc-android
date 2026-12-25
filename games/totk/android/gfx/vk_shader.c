@@ -47,16 +47,18 @@ int totk_depth_near_minus_w(void) __attribute__((weak));
 
 static pthread_once_t g_position_once = PTHREAD_ONCE_INIT;
 static unsigned g_position_policy;
-static int g_nan_minmax;       /* TOTK_VK_NAN_MINMAX (startup-only, default on; 0 = off): min / max / saturate with the Switch's NaN rules */
+static int g_nan_minmax;       /* TOTK_VK_NAN_MINMAX (startup-only, experimental, default off; exact 1 opts in) */
 static int g_varying_fix;      /* TOTK_VK_VARYING_FIX (startup-only, default on; 0 = off): vk_vs_module_for adds missing varyings */
+static void varying_report(void);
 static void position_init(void) {
     g_position_policy = vk_position_policy(getenv("TOTK_VK_POS_INVARIANT"), getenv("TOTK_VK_POS_NOCONTRACT"));
-    const char *nm = getenv("TOTK_VK_NAN_MINMAX"); g_nan_minmax = !(nm && !strcmp(nm, "0"));
+    const char *nm = getenv("TOTK_VK_NAN_MINMAX"); g_nan_minmax = nm && !strcmp(nm, "1");
     const char *vf = getenv("TOTK_VK_VARYING_FIX"); g_varying_fix = !(vf && !strcmp(vf, "0"));
-    LOGV("[nvn-vk] TOTK_VK_NAN_MINMAX=%d (startup-only): FMin/FMax/FClamp %s", g_nan_minmax, g_nan_minmax ? "-> NMin/NMax/NClamp (Maxwell NaN rules)" : "as translated");
+    LOGV("[nvn-vk] TOTK_VK_NAN_MINMAX=%d (startup-only, experimental): FMin/FMax/FClamp %s", g_nan_minmax, g_nan_minmax ? "-> NMin/NMax/NClamp" : "as translated");
     LOGV("[nvn-vk] TOTK_VK_VARYING_FIX=%d (startup-only): fragment inputs a vertex shader does not write %s", g_varying_fix, g_varying_fix ? "read (0, 0, 0, 1) as on Maxwell" : "left undefined");
     LOGV("[nvn-vk] TOTK_VK_POS_INVARIANT=%u (startup-only): vertex Position Invariant", g_position_policy & 1);
     LOGV("[nvn-vk] TOTK_VK_POS_NOCONTRACT=%u (startup-only): position-feeding float arithmetic NoContraction", g_position_policy >> 1);
+    if (g_varying_fix) atexit(varying_report);
 }
 
 static pthread_once_t g_int_fold_once = PTHREAD_ONCE_INIT;
@@ -110,17 +112,36 @@ static void seed_init(void) {
     for (int i = 0; i < 32; i++) snprintf(g_seed_tag + 2 * i, 3, "%02x", digest[i]);
 }
 static const char *seed_dir(void) { pthread_once(&g_seed_once, seed_init); return g_seed_dir; }
-/* Alternate seeds, position precision and integer folding namespace explicit
-   cache/import paths too. Both policies off retains legacy paths. Caller owns out. */
-const char *vk_shader_cache_path(const char *base, char *out, size_t size) {
+/* Every rewrite policy namespaces default and explicit cache/import paths.
+   All policies off retains legacy paths. Caller owns out. */
+static const char *cache_policy_path(const char *base, char *out, size_t size, unsigned policy) {
     pthread_once(&g_seed_once, seed_init);
     pthread_once(&g_position_once, position_init);
     pthread_once(&g_int_fold_once, int_fold_init);
     if (!base || !strcmp(base, "0")) return NULL;
     const char *suffix = vk_position_cache_suffix(g_position_policy);
-    const char *fold = g_int_fold ? ".intfold-v1" : "";
-    int n = g_seed_default ? snprintf(out, size, "%s%s%s", base, suffix, fold) : snprintf(out, size, "%s.%s%s%s", base, g_seed_tag, suffix, fold);
+    const char *fold = policy & 4 ? ".intfold-v1" : "";
+    const char *vary = policy & 2 ? ".vary-v1" : "", *nan = policy & 1 ? ".nan-v1" : "";
+    int n = g_seed_default ? snprintf(out, size, "%s%s%s%s%s", base, suffix, fold, vary, nan) :
+        snprintf(out, size, "%s.%s%s%s%s%s", base, g_seed_tag, suffix, fold, vary, nan);
     return n >= 0 && (size_t)n < size ? out : NULL;
+}
+const char *vk_shader_cache_path(const char *base, char *out, size_t size) {
+    pthread_once(&g_position_once, position_init);
+    pthread_once(&g_int_fold_once, int_fold_init);
+    return cache_policy_path(base, out, size, (g_int_fold ? 4u : 0) | (g_varying_fix ? 2u : 0) | (g_nan_minmax ? 1u : 0));
+}
+/* Prefer predecessors with a subset of the current rewrites, then other switch arms.
+ * Never cross seed/content or position identity. No directory scan or guessed filename stripping. */
+const char *vk_shader_cache_predecessor(const char *base, unsigned index, char *out, size_t size) {
+    pthread_once(&g_position_once, position_init);
+    pthread_once(&g_int_fold_once, int_fold_init);
+    unsigned current = (g_int_fold ? 4u : 0) | (g_varying_fix ? 2u : 0) | (g_nan_minmax ? 1u : 0);
+    for (unsigned siblings = 0; siblings < 2; siblings++) for (int policy = 7; policy >= 0; policy--) {
+        if ((unsigned)policy == current || !!((unsigned)policy & ~current) != siblings) continue;
+        if (!index--) return cache_policy_path(base, out, size, (unsigned)policy);
+    }
+    return NULL;
 }
 static void seed_io_start(void) {
     char path[1100];
@@ -165,9 +186,14 @@ void vk_shader_seed_startup(const char *game_dir) {
     if (vk_seed_io_enabled()) seed_io_start(); /* index/warming overlaps remaining boot work */
     else (void)vk_shaders_ready();
 }
-static uint64_t g_io_n, g_io_ns, g_io_max_ns;   /* seed files read since the last vk_shader_io_take (the stutter log) */
-static _Atomic uint64_t g_io_cum_ns;            /* all seed reads (the long-frame log) */
-void vk_shader_io_take(uint64_t *n, uint64_t *ns, uint64_t *max_ns) { *n = g_io_n; *ns = g_io_ns; *max_ns = g_io_max_ns; g_io_n = g_io_ns = g_io_max_ns = 0; vk_seed_io_report(); vk_compute_report(); }
+/* read_file() also serves pipeline workers; interval fields are independent
+   atomic samples, not a transaction, and never race with recorder resets. */
+static _Atomic uint64_t g_io_n, g_io_ns, g_io_max_ns;
+static _Atomic uint64_t g_io_cum_ns;
+void vk_shader_io_take(uint64_t *n, uint64_t *ns, uint64_t *max_ns) {
+    *n = atomic_exchange(&g_io_n, 0); *ns = atomic_exchange(&g_io_ns, 0); *max_ns = atomic_exchange(&g_io_max_ns, 0);
+    vk_seed_io_report(); vk_compute_report(); varying_report();
+}
 uint64_t vk_shader_io_cum_ns(void) { return atomic_load(&g_io_cum_ns); }
 static char *read_file_(const char *path, size_t *len);
 static char *read_file(const char *path, size_t *len) {
@@ -175,7 +201,9 @@ static char *read_file(const char *path, size_t *len) {
     const char *name = strrchr(path, '/'); if (name) name++; else name = path;
     char *r = vk_seed_io_active() ? vk_seed_io_read(name, len) : read_file_(path, len);
     uint64_t dt = host_now_ns() - t0;
-    g_io_n++; g_io_ns += dt; g_io_cum_ns += dt; if (dt > g_io_max_ns) g_io_max_ns = dt;
+    atomic_fetch_add(&g_io_n, 1); atomic_fetch_add(&g_io_ns, dt); atomic_fetch_add(&g_io_cum_ns, dt);
+    uint64_t old = atomic_load(&g_io_max_ns);
+    while (old < dt && !atomic_compare_exchange_weak(&g_io_max_ns, &old, dt)) {}
     return r;
 }
 static char *read_file_(const char *path, size_t *len) {
@@ -421,121 +449,52 @@ static int spirv_image_features_ok(const uint32_t *w, size_t nw, int can_read, i
     }
     return 1;
 }
-static int hexval(int c) { return totk_vk_hex_nibble((unsigned char)c); }
-
-static int shader_parse_vk_refl_slow(vk_shader *sh, char *txt, int capb) {
-    for (char *save = NULL, *line = strtok_r(txt, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (!strncmp(line, "stage ", 6)) sh->stage = atoi(line + 6);
-        else if (!strncmp(line, "local ", 6)) sscanf(line + 6, "%u %u %u", &sh->local[0], &sh->local[1], &sh->local[2]);
-        else if (!strncmp(line, "depth ", 6)) sh->writes_depth = atoi(line + 6);
-        else if (!strncmp(line, "c1 ", 3)) totk_vk_refl_decode_c1(line + 3, line + strlen(line), &sh->c1, &sh->c1_len);
-        else if (!strncmp(line, "vin", 3)) totk_vk_refl_parse_vin(line + 3, line + strlen(line), &sh->vin_mask, sh->vin_class);
-        else if (!strncmp(line, "fout", 4)) totk_vk_refl_parse_fout(line + 4, line + strlen(line), &sh->fout_mask);
-        else if (line[0] == 'b' && line[1] == ' ') {
-            int bnd, cnt, dt, kind, reg, sreg, off, rw, tgt, isint; uint64_t extent = 0;
-            if (sscanf(line + 2, "%d %d %d %d %d %d %d %d %d %d %" SCNu64, &bnd, &cnt, &dt, &kind, &reg, &sreg, &off, &rw, &tgt, &isint, &extent) < 10) continue;
-            if (sh->nb == capb) { capb = capb ? 2 * capb : 16; sh->b = realloc(sh->b, (size_t)capb * sizeof *sh->b); }
-            sh->b[sh->nb++] = (vk_bind){(uint16_t)bnd, (uint16_t)(cnt > 0 ? cnt : 1), (uint8_t)kind, (uint8_t)dt, (uint8_t)tgt, (uint8_t)rw, (uint8_t)isint, (int16_t)reg, (int16_t)sreg, (uint16_t)off, extent};
-        }
-    }
-    return capb;
-}
-
-static void shader_parse_vk_refl(vk_shader *sh, char *txt, size_t vk_len) {
-    sh->local[0] = sh->local[1] = sh->local[2] = 1;
-    if (!totk_vk_spv_fast_on()) { (void)shader_parse_vk_refl_slow(sh, txt, 0); return; }
-    int capb = 0; const char *p = txt, *end = txt + vk_len;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        const char *eol = nl ? nl : end; size_t ln = (size_t)(eol - p);
-        if (ln >= 6 && !memcmp(p, "stage ", 6)) sh->stage = totk_vk_atoi_span(p + 6, eol);
-        else if (ln >= 6 && !memcmp(p, "local ", 6)) {
-            int32_t lv = 1; const char *q = p + 6;
-            for (int k = 0; k < 3; k++) { q = totk_vk_parse_i32(q, eol, &lv); if (!q) break; sh->local[k] = (uint32_t)lv; }
-        } else if (ln >= 6 && !memcmp(p, "depth ", 6)) sh->writes_depth = totk_vk_atoi_span(p + 6, eol);
-        else if (ln >= 3 && !memcmp(p, "c1 ", 3)) totk_vk_refl_decode_c1(p + 3, eol, &sh->c1, &sh->c1_len);
-        else if (ln >= 3 && !memcmp(p, "vin", 3)) totk_vk_refl_parse_vin(p + 3, eol, &sh->vin_mask, sh->vin_class);
-        else if (ln >= 4 && !memcmp(p, "fout", 4)) totk_vk_refl_parse_fout(p + 4, eol, &sh->fout_mask);
-        else if (ln >= 2 && p[0] == 'b' && p[1] == ' ') {
-            int32_t v[10]; uint64_t ext = 0;
-            if (totk_vk_refl_parse_bind(p + 2, eol, v, &ext)) {
-                if (sh->nb == capb) { capb = capb ? 2 * capb : 16; sh->b = realloc(sh->b, (size_t)capb * sizeof *sh->b); }
-                sh->b[sh->nb++] = (vk_bind){(uint16_t)v[0], (uint16_t)(v[1] > 0 ? v[1] : 1), (uint8_t)v[3], (uint8_t)v[2], (uint8_t)v[8], (uint8_t)v[7], (uint8_t)v[9], (int16_t)v[4], (int16_t)v[5], (uint16_t)v[6], ext};
-            }
-        }
-        p = nl ? nl + 1 : end;
-    }
-}
-
-static void shader_classify_meta(vk_shader *sh, const char *variant, const uint32_t *w, size_t nw) {
-    vk_load_certificate proof = vk_load_certify(w, nw, sh->stage == 1);
-    sh->load_position_attr = proof.position_attr; sh->load_full_outputs = proof.full_outputs;
-    static uint64_t nmark; int m = spirv_mark_stores(sh, w, nw);
-    if (m && ++nmark <= 8) LOGV("shader %s writes %d storage binding(s) (from its SPIR-V)", variant, m);
-    if (sh->stage == 1) {
-        sh->fout_span = spirv_fout_locations(w, nw);
-        if (vk_unwritten_mask_on()) sh->fout_mask |= sh->fout_span;
-    }
-    for (int i = 0; i < sh->nb; i++) if (sh->b[i].rw &&
-        (sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
-         sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) { sh->has_storage_writes = 1; break; }
-    if (sh->stage == 1 && vk_native_ui_enabled()) sh->fragcoord_xy = spirv_fragcoord_xy(w, nw);
-    sh->canvas_ui = vk_canvas_ui_shader(sh->key, 0) ? 2 : vk_canvas_ui_shader(sh->key, 1);
-    sh->canvas_transfer = vk_canvas_transfer_shader(sh->key);
-    if (sh->stage == 0) sh->framegen_camera_layout = (uint8_t)vk_fg_camera_layout(sh->key);
-    if (sh->stage == 1) sh->framegen_raster_depth = (uint8_t)vk_fg_raster_depth_shader(sh->key);
-    sh->framegen_plane = (uint8_t)vk_fg_plane_shader(sh->key, (unsigned)sh->stage);
-    if (sh->stage == 0) sh->framegen_uncertified_plane = (uint8_t)vk_fg_plane_shader(sh->key, 2);
-    sh->native_1x = sh->fragcoord_xy || sh->has_storage_writes;
-    for (int i = 0; i < sh->nb; i++) {
-        const vk_bind *b = &sh->b[i];
-        if (b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !b->rw && b->reg >= 0 && b->reg < 16) sh->has_storage_reads = 1;
-        if (b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->reg >= 0 && b->reg < 16 && (b->kind == RB_CBUF || b->kind == RB_UBO_PTR)) sh->uniform_prepare_mask |= 1u << b->reg;
-        if (b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) sh->native_1x = 1;
-        if (b->dtype != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b->dtype != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b->dtype != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
-        if (b->kind == RB_IMG) { if (b->reg >= 0 && b->reg < 32) sh->native_img_mask |= 1u << b->reg; }
-        else if (b->reg >= 0 && b->reg < 128) sh->native_tex_mask[b->reg / 64] |= 1ull << (b->reg & 63);
-    }
-}
-
-static int shader_rewrite_frag_spv(vk_shader *sh, const char *variant, char **spv_p, size_t *spv_len_p) {
-    size_t nw = *spv_len_p / 4; uint32_t *words = (uint32_t *)*spv_p;
-    if (vk_spirv_early_tests(&words, &nw, sh->early_tests && earlyz_on() && !sh->alpha_func) < 0) {
-        RED(16, "shader %s: invalid fragment execution modes", variant); return 0;
-    }
-    *spv_p = (char *)words; *spv_len_p = nw * 4;
-    size_t nnw; uint32_t *pw = spirv_depth_nudge((const uint32_t *)*spv_p, *spv_len_p / 4, &nnw);
-    if (pw) { free(*spv_p); *spv_p = (char *)pw; *spv_len_p = nnw * 4; sh->depth_spec = 1; }
-    patch_set((uint32_t *)*spv_p, *spv_len_p / 4, 1);
-    if (sh->alpha_func) {
-        unsigned binding = 0;
-        for (int i = 0; i < sh->nb; i++) if (sh->b[i].binding >= binding) binding = sh->b[i].binding + 1;
-        pw = vk_spirv_alpha_test((const uint32_t *)*spv_p, *spv_len_p / 4, sh->alpha_func, binding, &nnw);
-        if (!pw || binding > UINT16_MAX) {
-            RED(16, "shader %s: cannot build alpha-test comparison %u", variant, sh->alpha_func); free(pw); return 0;
-        }
-        free(*spv_p); *spv_p = (char *)pw; *spv_len_p = nnw * 4;
-        sh->b = realloc(sh->b, (size_t)(sh->nb + 1) * sizeof *sh->b);
-        sh->b[sh->nb++] = (vk_bind){.binding = binding, .count = 1, .kind = RB_ALPHA, .dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .reg = -1, .sreg = -1, .extent = 16};
-        sh->load_full_outputs = 0;
-    }
-    return 1;
-}
-
-static int shader_rewrite_stage_spv(vk_shader *sh, const char *variant, char **spv_p, size_t *spv_len_p) {
+static int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+/* The only module postprocessing chain. Pair-specific vertex replacements pass
+   through here too, so integer folding and future passes cannot be bypassed. */
+static int shader_postprocess(vk_shader *sh, char **data, size_t *length) {
+#define SHADER_RED(n, ...) do { static _Atomic unsigned said_; if (atomic_fetch_add(&said_, 1) < (n)) LOGV("【红】" __VA_ARGS__); } while (0)
+    char *spv = *data; size_t spv_len = *length;
+    const char *variant = sh->key;
+    int result = -1;
     if (sh->stage == 0 && g_position_policy) {
-        size_t nw = *spv_len_p / 4; uint32_t *words = (uint32_t *)*spv_p;
+        size_t nw = spv_len / 4; uint32_t *words = (uint32_t *)spv;
         if (vk_spirv_position(&words, &nw, g_position_policy) < 0) {
-            RED(16, "shader %s: cannot preserve requested vertex position precision; refused", variant); return 0;
+            SHADER_RED(16, "shader %s: cannot preserve requested vertex position precision; refused", variant);
+            goto done;
         }
-        *spv_p = (char *)words; *spv_len_p = nw * 4;
+        spv = (char *)words; spv_len = nw * 4;
     }
-    if (g_nan_minmax && vk_spirv_nan_minmax((uint32_t *)*spv_p, *spv_len_p / 4) < 0) RED(16, "shader %s: TOTK_VK_NAN_MINMAX: malformed module", variant);
-    if (sh->stage == 1 && !shader_rewrite_frag_spv(sh, variant, spv_p, spv_len_p)) return 0;
+    if (g_nan_minmax && vk_spirv_nan_minmax((uint32_t *)spv, spv_len / 4) < 0)
+        SHADER_RED(16, "shader %s: TOTK_VK_NAN_MINMAX: malformed module", variant);
+    if (sh->stage == 1) {
+        size_t nw = spv_len / 4; uint32_t *words = (uint32_t *)spv;
+        if (vk_spirv_early_tests(&words, &nw, sh->early_tests && earlyz_on() && !sh->alpha_func) < 0) {
+            SHADER_RED(16, "shader %s: invalid fragment execution modes", variant); goto done;
+        }
+        spv = (char *)words; spv_len = nw * 4;
+        size_t nnw; uint32_t *pw = spirv_depth_nudge((const uint32_t *)spv, spv_len / 4, &nnw);
+        if (pw) { free(spv); spv = (char *)pw; spv_len = nnw * 4; sh->depth_spec = 1; }
+        patch_set((uint32_t *)spv, spv_len / 4, 1);
+        if (sh->alpha_func) {
+            unsigned binding=0;
+            for (int i=0;i<sh->nb;i++) if (sh->b[i].binding>=binding) binding=sh->b[i].binding+1;
+            pw=vk_spirv_alpha_test((const uint32_t *)spv,spv_len/4,sh->alpha_func,binding,&nnw);
+            if (!pw || binding>UINT16_MAX) {
+                SHADER_RED(16,"shader %s: cannot build alpha-test comparison %u",variant,sh->alpha_func);
+                free(pw); goto done;
+            }
+            free(spv); spv=(char *)pw; spv_len=nnw*4;
+            sh->b=realloc(sh->b,(size_t)(sh->nb+1)*sizeof *sh->b);
+            sh->b[sh->nb++]=(vk_bind){.binding=binding,.count=1,.kind=RB_ALPHA,
+                .dtype=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,.reg=-1,.sreg=-1,.extent=16};
+            sh->load_full_outputs=0;
+        }
+    }
     if (V.subgroup_fix) {
-        size_t nw = *spv_len_p / 4; uint32_t *words = (uint32_t *)*spv_p;
+        size_t nw = spv_len / 4; uint32_t *words = (uint32_t *)spv;
         int fixed = vk_spirv_subgroup32(&words, &nw);
-        *spv_p = (char *)words; *spv_len_p = nw * 4;
+        spv = (char *)words; spv_len = nw * 4;
         if (fixed > 0) {
             sh->required_subgroup_size = vk_subgroup_required(stage_flags(sh->stage), V.subgroup_control,
                 V.subgroup_sizes.requiredSubgroupSizeStages, V.subgroup_sizes.minSubgroupSize, V.subgroup_sizes.maxSubgroupSize);
@@ -543,106 +502,20 @@ static int shader_rewrite_stage_spv(vk_shader *sh, const char *variant, char **s
             if (physical < 32 || physical > 128 || (physical & (physical - 1)) ||
                 !(V.subgroup.supportedStages & stage_flags(sh->stage)) ||
                 !(V.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT)) fixed = -1;
-            else LOGV("subgroup shader %s: logical 32, physical %u%s", variant, physical, sh->required_subgroup_size ? " (pinned)" : " (fixed default)");
+            else LOGV("subgroup shader %s: logical 32, physical %u%s", variant, physical,
+                sh->required_subgroup_size ? " (pinned)" : " (fixed default)");
         }
-        if (fixed < 0) { RED(32, "subgroup shader %s: cannot preserve 32-lane semantics on this device/module; refused", variant); return 0; }
+        if (fixed < 0) {
+            SHADER_RED(32, "subgroup shader %s: cannot preserve 32-lane semantics on this device/module; refused", variant);
+            goto done;
+        }
     }
-    if (g_int_fold && vk_spirv_int_fold((uint32_t *)*spv_p, *spv_len_p / 4) < 0)
-        RED(16, "shader %s: integer proof unavailable; retaining original module", variant);
-    if (sh->stage == 0) sh->io_known = !vk_spirv_io((const uint32_t *)*spv_p, *spv_len_p / 4, 3, &sh->vout_mask, NULL);
-    else if (sh->stage == 1) sh->io_known = !vk_spirv_io((const uint32_t *)*spv_p, *spv_len_p / 4, 1, &sh->fin_mask, sh->fin_kind);
-    return 1;
-}
-
-static vk_shader *shader_fail_cleanup(char *spv, vk_shader *sh) {
-    free(spv);
-    if (sh) { if (sh->mod) vkDestroyShaderModule(V.dev, sh->mod, NULL); free(sh->b); free(sh->c1); free(sh); }
-    return NULL;
-}
-
-static void shader_add_touch_bind(vk_shader *sh, int i, const vk_bind *b, int pimg, int is_sbuf) {
-    int is_stbuf = b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-    int is_ubo = b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    int pm_bad = !b->kind || b->kind == RB_IMG;
-    int pm_skip = !pm_bad && (is_ubo || b->dtype == VK_DESCRIPTOR_TYPE_SAMPLER);
-    int pm_tex = !pm_bad && !pm_skip && b->reg >= 0 && b->reg < 128 && (b->dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->dtype == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
-    int fb_bad = is_ubo ? (b->kind != RB_SUPPORT && b->kind != RB_CBUF && b->kind != RB_C1 && b->kind != RB_DRV0 && b->kind != RB_DRV2) : (b->dtype != VK_DESCRIPTOR_TYPE_SAMPLER && ((b->dtype != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b->dtype != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) || (b->kind != RB_TEX && b->kind != RB_TEXSAMP) || b->count != 1u || b->reg < 0 || b->reg >= 128));
-    int fb_tex = !is_ubo && !fb_bad && b->dtype != VK_DESCRIPTOR_TYPE_SAMPLER;
-    totk_sh_touch_sum_add_stor(&sh->touch_sum, i, b->rw, is_sbuf, is_stbuf, b->reg);
-    totk_sh_touch_sum_add_img(&sh->touch_sum, i, b->rw, pimg);
-    totk_sh_touch_sum_add_pm_fb(&sh->touch_sum, i, pm_bad, pm_skip, pm_tex, fb_bad, fb_tex);
-    int is_cis = b->dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    totk_sh_ub_gw_sum_add(&sh->ub_gw_sum, i, pimg, is_cis && b->reg >= 0 && b->reg < 128);
-}
-static void shader_build_bind_sum(vk_shader *sh) {
-    memset(&sh->fg_sum, 0, sizeof sh->fg_sum);
-    memset(&sh->touch_sum, 0, sizeof sh->touch_sum);
-    memset(&sh->ub_gw_sum, 0, sizeof sh->ub_gw_sum);
-    for (int i = 0; i < sh->nb; i++) {
-        const vk_bind *b = &sh->b[i];
-        int blk = b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-        int ucb = b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && (b->kind == RB_CBUF || b->kind == RB_UBO_PTR);
-        int pimg = b->dtype == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        int is_sbuf = b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, is_simg = b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        int is_cam = (b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || is_sbuf) && (b->kind == RB_CBUF || b->kind == RB_UBO_PTR);
-        totk_sh_bind_sum_add(&sh->bind_sum, b->count, b->rw, blk, ucb, b->reg, pimg);
-        totk_sh_fg_sum_add(&sh->fg_sum, i, b->rw, is_simg, is_sbuf, is_cam, b->reg);
-        shader_add_touch_bind(sh, i, b, pimg, is_sbuf);
-    }
-    totk_sh_bind_sum_finish(&sh->bind_sum);
-    totk_sh_fg_sum_finish(&sh->fg_sum, sh->nb);
-    totk_sh_touch_sum_finish(&sh->touch_sum, sh->nb);
-    totk_sh_ub_gw_sum_finish(&sh->ub_gw_sum, sh->nb);
-}
-
-typedef struct { char *name, *deps; } variant_t;
-typedef struct { variant_t *v; int n; uint64_t epoch; } variant_list;
-static variant_list *variants_of(const char *key);
-/* A slot the game binds a BUFFER texture to arrives from the translator as a sampled 2D image read with
-   texelFetch(sampler2D, ivec2(x, 0), 0). A buffer texture has no image (vk_res.c serves it as a VkBufferView only), so
-   the slot got the all-zero dummy: skinning palettes and per-batch tables read zeros. The variant's deps name those slots
-   (tex:<slot>=buffer): retype them to texel buffers (vk_tbuf_spv.h) and relabel the reflection to match.
-   TOTK_VK_TBUF_RETYPE=0: off, as before. A module outside the admitted shape is left as it was, and says so. */
-/* A seed translated with depth_minus_w for a game that selects NEAR_IS_ZERO (the Age of Calamity seed builders pass true
-   unconditionally; the game calls nvnDeviceSetDepthMode with NEAR_IS_ZERO) ends every vertex shader with z = (z + w) / 2.
-   Shaders translated at run time follow the game's mode and have no such ending, so they land behind every seed shader's
-   depth. When the game's mode is NEAR_IS_ZERO that ending is made the identity (vk_depth_spv.h). A module without it is left
-   alone, so a correctly built seed costs one scan. TOTK_VK_STRIP_MINUS_W=0 turns this off. */
-static void shader_strip_minus_w(const char *variant, char *spv, size_t spv_len) {
-    static int on = -1; static _Atomic int n_done, n_refused;
-    if (on < 0) { const char *e = getenv("TOTK_VK_STRIP_MINUS_W"); on = !(e && !strcmp(e, "0")); }
-    if (!on || !totk_depth_near_minus_w || totk_depth_near_minus_w()) return;
-    int rc = vk_spirv_strip_minus_w((uint32_t *)spv, spv_len / 4);
-    if (rc == 1) { int n = atomic_fetch_add(&n_done, 1) + 1;
-        if (n <= 4 || !(n & (n - 1))) LOGV("shader %.16s: clip-depth conversion for NEAR_IS_MINUS_W removed (the game selected NEAR_IS_ZERO); %d so far", variant, n); }
-    else if (rc < 0 && atomic_fetch_add(&n_refused, 1) < 8) RED(8, "shader %.16s: a clip-depth conversion was found but not in the one form that can be removed", variant);
-}
-static void shader_retype_tbuf(vk_shader *sh, const char *variant, char **spv_p, size_t *spv_len_p) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("TOTK_VK_TBUF_RETYPE"); on = !(e && !strcmp(e, "0")); }
-    if (!on) return;
-    variant_list *vl = variants_of(variant); const char *deps = NULL;
-    for (int i = 0; vl && i < vl->n; i++) if (!strcmp(vl->v[i].name, variant)) { deps = vl->v[i].deps; break; }
-    if (!deps || !strstr(deps, "=buffer")) return;
-    uint32_t bind[VK_TBUF_SPV_MAX_BINDINGS]; int idx[VK_TBUF_SPV_MAX_BINDINGS], n = 0;
-    for (int i = 0; i < sh->nb; i++) {
-        const vk_bind *b = &sh->b[i];
-        if (b->kind != RB_TEXSAMP || b->dtype != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->target != 1 || b->reg < 0 || b->count != 1) continue;
-        char want[32]; int len = snprintf(want, sizeof want, "tex:%d=buffer", b->reg);
-        const char *hit = NULL;
-        for (const char *q = deps; (q = strstr(q, want)) != NULL; q += len)
-            if ((q == deps || q[-1] == ';') && (!q[len] || q[len] == ';')) { hit = q; break; }
-        if (!hit) continue;
-        if (n == VK_TBUF_SPV_MAX_BINDINGS) { RED(8, "shader %s: more buffer-texture slots than the retype handles; they read zeros", variant); return; }
-        bind[n] = b->binding; idx[n++] = i;
-    }
-    if (!n) return;
-    uint32_t *words = (uint32_t *)*spv_p; size_t nw = *spv_len_p / 4;
-    int r = vk_spirv_tbuf(&words, &nw, bind, n);
-    if (r != n) { RED(16, "shader %s: %d buffer-texture slot(s) are not in the shape the retype admits (%d); they read zeros", variant, n, r); return; }
-    *spv_p = (char *)words; *spv_len_p = nw * 4;
-    for (int i = 0; i < n; i++) { vk_bind *b = &sh->b[idx[i]]; b->kind = RB_TBUF; b->dtype = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; b->target = 10; }
-    static int logged; if (logged < 8) { logged++; LOGV("shader %.16s (stage %d): %d buffer-texture slot(s) retyped to texel buffers", variant, sh->stage, n); }
+    if (g_int_fold && vk_spirv_int_fold((uint32_t *)spv, spv_len / 4) < 0)
+        SHADER_RED(16, "shader %s: integer proof unavailable; retaining original module", variant);
+    result = 0;
+done:
+    *data = spv; *length = spv_len; return result;
+#undef SHADER_RED
 }
 static vk_shader *shader_load(const char *variant, int early_tests) {
     pthread_once(&g_position_once, position_init); pthread_once(&g_int_fold_once, int_fold_init);
@@ -657,12 +530,70 @@ static vk_shader *shader_load(const char *variant, int early_tests) {
     if (!spirv_image_features_ok((const uint32_t *)spv, spv_len / 4, V.has_image_read_without_format, V.has_image_write_without_format)) {
         RED(16, "shader %s: malformed SPIR-V or unsupported formatless storage image capability", variant); free(spv); free(txt); return NULL;
     }
-    sh = calloc(1, sizeof *sh); memcpy(sh->key, key.variant, sizeof sh->key); sh->early_tests = key.early_tests & 1; sh->alpha_func = key.early_tests >> 1; sh->spv_bytes = spv_len;
-    shader_parse_vk_refl(sh, txt, vk_len); free(txt);
-    shader_retype_tbuf(sh, variant, &spv, &spv_len);
-    shader_strip_minus_w(variant, spv, spv_len);
-    shader_classify_meta(sh, variant, (const uint32_t *)spv, spv_len / 4);
-    if (!shader_rewrite_stage_spv(sh, variant, &spv, &spv_len)) return shader_fail_cleanup(spv, sh);
+    sh = calloc(1, sizeof *sh); memcpy(sh->key, key.variant, sizeof sh->key); sh->early_tests = key.early_tests & 1; sh->alpha_func = key.early_tests >> 1;
+    sh->spv_bytes = spv_len;
+    sh->local[0] = sh->local[1] = sh->local[2] = 1;
+    int capb = 0;
+    for (char *save = NULL, *line = strtok_r(txt, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (!strncmp(line, "stage ", 6)) sh->stage = atoi(line + 6);
+        else if (!strncmp(line, "local ", 6)) sscanf(line + 6, "%u %u %u", &sh->local[0], &sh->local[1], &sh->local[2]);
+        else if (!strncmp(line, "depth ", 6)) sh->writes_depth = atoi(line + 6);
+        else if (!strncmp(line, "c1 ", 3)) {
+            const char *h = line + 3; size_t n = strlen(h) / 2;
+            sh->c1 = calloc(1, n ? n : 1); sh->c1_len = (uint32_t)n;
+            for (size_t i = 0; i < n; i++) { int a = hexval(h[2 * i]), b = hexval(h[2 * i + 1]); sh->c1[i] = (uint8_t)(a < 0 || b < 0 ? 0 : a << 4 | b); }
+        } else if (!strncmp(line, "vin", 3)) {
+            for (char *p = line + 3; *p; ) { while (*p == ' ') p++; if (!*p) break; int loc, cls; if (sscanf(p, "%d:%d", &loc, &cls) == 2 && loc >= 0 && loc < 32) { sh->vin_mask |= 1u << loc; sh->vin_class[loc] = (uint8_t)cls; } while (*p && *p != ' ') p++; }
+        } else if (!strncmp(line, "fout", 4)) {
+            for (char *p = line + 4; *p; ) { while (*p == ' ') p++; if (!*p) break; int i = atoi(p); if (i >= 0 && i < 8) sh->fout_mask |= 1u << i; while (*p && *p != ' ') p++; }
+        } else if (line[0] == 'b' && line[1] == ' ') {
+            int bnd, cnt, dt, kind, reg, sreg, off, rw, tgt, isint; uint64_t extent = 0;   /* old ten-field seeds */
+            if (sscanf(line + 2, "%d %d %d %d %d %d %d %d %d %d %" SCNu64, &bnd, &cnt, &dt, &kind, &reg, &sreg, &off, &rw, &tgt, &isint, &extent) < 10) continue;
+            if (sh->nb == capb) { capb = capb ? 2 * capb : 16; sh->b = realloc(sh->b, (size_t)capb * sizeof *sh->b); }
+            sh->b[sh->nb++] = (vk_bind){(uint16_t)bnd, (uint16_t)(cnt > 0 ? cnt : 1), (uint8_t)kind, (uint8_t)dt, (uint8_t)tgt, (uint8_t)rw, (uint8_t)isint, (int16_t)reg, (int16_t)sreg, (uint16_t)off, extent};
+        }
+    }
+    free(txt);
+    { vk_load_certificate proof = vk_load_certify((const uint32_t *)spv, spv_len / 4, sh->stage == 1);
+      sh->load_position_attr = proof.position_attr; sh->load_full_outputs = proof.full_outputs; }
+    { static uint64_t nmark; int m = spirv_mark_stores(sh, (const uint32_t *)spv, spv_len / 4);
+      if (m && ++nmark <= 8) LOGV("shader %s writes %d storage binding(s) (from its SPIR-V)", variant, m); }
+    if (sh->stage == 1) {   /* kept for a live TOTK_VK_UNWRITTEN_MASK; the launch switch also extends fout_mask, as before */
+        sh->fout_span = spirv_fout_locations((const uint32_t *)spv, spv_len / 4);
+        if (vk_unwritten_mask_on()) sh->fout_mask |= sh->fout_span;
+    }
+    for (int i = 0; i < sh->nb; i++) if (sh->b[i].rw &&
+        (sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+         sh->b[i].dtype == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) { sh->has_storage_writes = 1; break; }
+    if (sh->stage == 1 && vk_native_ui_enabled()) sh->fragcoord_xy = spirv_fragcoord_xy((const uint32_t *)spv, spv_len / 4);
+    sh->canvas_ui = vk_canvas_ui_shader(sh->key,0) ? 2 : vk_canvas_ui_shader(sh->key,1);
+    sh->canvas_transfer = vk_canvas_transfer_shader(sh->key);
+    if (sh->stage == 0) sh->framegen_camera_layout = (uint8_t)vk_fg_camera_layout(sh->key);
+    if (sh->stage == 1) sh->framegen_raster_depth = (uint8_t)vk_fg_raster_depth_shader(sh->key);
+    sh->framegen_plane=(uint8_t)vk_fg_plane_shader(sh->key,(unsigned)sh->stage);
+    if (sh->stage==0) sh->framegen_uncertified_plane=(uint8_t)vk_fg_plane_shader(sh->key,2);
+    sh->native_1x = sh->fragcoord_xy || sh->has_storage_writes;
+    for (int i = 0; i < sh->nb; i++) {
+        const vk_bind *b = &sh->b[i];
+        if (b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !b->rw && b->reg >= 0 && b->reg < 16)
+            sh->has_storage_reads = 1;
+        if (b->dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->reg >= 0 && b->reg < 16 &&
+            (b->kind == RB_CBUF || b->kind == RB_UBO_PTR)) sh->uniform_prepare_mask |= 1u << b->reg;
+        if (b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) sh->native_1x = 1;
+        if (b->dtype != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b->dtype != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            b->dtype != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+        if (b->kind == RB_IMG) { if (b->reg >= 0 && b->reg < 32) sh->native_img_mask |= 1u << b->reg; }
+        else if (b->reg >= 0 && b->reg < 128) sh->native_tex_mask[b->reg/64] |= 1ull << (b->reg&63);
+    }
+    if (shader_postprocess(sh, &spv, &spv_len) < 0) {
+        free(spv); free(sh->b); free(sh->c1); free(sh); return NULL;
+    }
+    if (g_varying_fix) {
+        if (sh->stage == 0) sh->io_known = !vk_spirv_io((const uint32_t *)spv, spv_len / 4, 3, &sh->vout_mask, NULL);
+        else if (sh->stage == 1) sh->io_known = !vk_spirv_io((const uint32_t *)spv, spv_len / 4, 1, &sh->fin_mask, sh->fin_kind);
+    }
+    if (sh->stage == 0) sh->io_known = !vk_spirv_io((const uint32_t *)spv, spv_len / 4, 3, &sh->vout_mask, NULL);
+    else if (sh->stage == 1) sh->io_known = !vk_spirv_io((const uint32_t *)spv, spv_len / 4, 1, &sh->fin_mask, sh->fin_kind);
     VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spv_len, .pCode = (const uint32_t *)spv};
     VkResult r = vkCreateShaderModule(V.dev, &mci, NULL, &sh->mod); free(spv); spv = NULL;
     if (r) { RED(16, "vkCreateShaderModule %s: %d", variant, r); return shader_fail_cleanup(NULL, sh); }
@@ -937,135 +868,91 @@ void vk_prog_prepare(const prog_t *p) {
 }
 void mtl_prog_release(prog_t *p) { if (!p->serial) return; pthread_mutex_lock(&g_progs_mu); nvn_hm_del(&g_progs, &p->serial); pthread_mutex_unlock(&g_progs_mu); }   /* the vk_prog leaks a little; programs are few */
 /* ---------- varyings a fragment shader reads that the vertex shader does not write (vk_varyings.h) ---------- */
-struct vk_vfix { uint32_t missing; uint64_t kind_pack; uint8_t kind[32]; VkShaderModule mod; struct vk_vfix *next; };
+struct vk_vfix { const vk_shader *fs; uint32_t missing; uint8_t kind[32]; VkShaderModule mod; struct vk_vfix *next; };
+/* Cache lookup/claim/publication only: never held across seed IO, rewriting,
+   driver calls, or logging. Cache-only pipeline probes use trylock. */
 static pthread_mutex_t g_vfix_mu = PTHREAD_MUTEX_INITIALIZER;
-static totk_vfix_map_t g_vfix_map;
-static _Thread_local totk_vfix_memo4 *t_vfix4;
-static totk_vfix_memo4 *vfix_tls(void) {
-    if (!t_vfix4) t_vfix4 = calloc(1, sizeof *t_vfix4);
-    return t_vfix4;
+static pthread_cond_t g_vfix_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic uint64_t g_vfix_patched, g_vfix_fallback, g_vfix_reported = UINT64_MAX;
+/* Cumulative distinct shader pairs, emitted only on change at the existing
+   stutter-report cadence and at normal exit. No per-draw logging. */
+static void varying_report(void) {
+    if (!g_varying_fix) return;
+    uint64_t patched = atomic_load(&g_vfix_patched), fallback = atomic_load(&g_vfix_fallback), total = patched + fallback;
+    int changed = total != atomic_exchange(&g_vfix_reported, total);
+    if (changed) LOGV("[varyings] session shader_pairs patched=%" PRIu64 " fallback=%" PRIu64, patched, fallback);
 }
-/* The vertex module as shader_load made it, again: read from the seed (seed IO keeps it in memory) with the same
-   vertex-stage rewrites in the same order (position precision, NaN rules, 32-lane subgroups). Keep in step with
-   shader_load. NULL on failure. */
+/* No retained SPIR-V source RAM (budget: 0 bytes). Seed IO transfers ownership
+   of a mutable payload and may perform storage IO again. Its own lock and our
+   atomic accounting support workers. Never mutate published shader metadata. */
 static uint32_t *vs_words_again(const vk_shader *vs, size_t *nw) {
     char path[1024]; size_t len = 0;
     snprintf(path, sizeof path, "%s/%s.spv", seed_dir(), vs->key);
     uint32_t *words = (uint32_t *)read_file(path, &len);
     if (!words || len % 4 || len < 20) { free(words); return NULL; }
     *nw = len / 4;
-    if (g_position_policy && vk_spirv_position(&words, nw, g_position_policy) < 0) { free(words); return NULL; }
-    if (g_nan_minmax && vk_spirv_nan_minmax(words, *nw) < 0) { free(words); return NULL; }
-    if (V.subgroup_fix && vk_spirv_subgroup32(&words, nw) < 0) { free(words); return NULL; }
     return words;
 }
-/* The vertex module to draw with fs: vs->mod, or (once per vertex shader and set of missing Locations and their kinds,
-   any thread: pipelines compile on workers) a copy whose missing varyings are written (0, 0, 0, 1) as Maxwell reads
-   them. Any failure keeps vs->mod (the old behaviour) and says so once. */
-VkShaderModule vk_vs_module_for(vk_shader *vs, const vk_shader *fs) {
+/* A cache-only probe (create=0) never waits or performs IO/driver work: NULL
+   means the pipeline must use the normal compile-required path. Actual builds
+   (create=1) single-flight each VS/interface; a same-interface join can wait
+   for its seed IO/postprocessing/driver call, with no driver latency bound.
+   Different interfaces never hold the lookup mutex while creating modules. */
+VkShaderModule vk_vs_module_for(vk_shader *vs, const vk_shader *fs, int create) {
     if (!g_varying_fix || !vs || !fs || !vs->io_known || !fs->io_known) return vs ? vs->mod : VK_NULL_HANDLE;
     uint32_t missing = fs->fin_mask & ~vs->vout_mask;
     if (!missing) return vs->mod;
-    int fast = totk_vk_shader_fast_on(); uint64_t hit = 0;
-    totk_vfix_memo4 *tm = fast ? vfix_tls() : NULL;
-    if (tm && totk_vfix_memo4_find(tm, (uint64_t)(uintptr_t)vs, (uint64_t)(uintptr_t)fs, &hit)) return (VkShaderModule)(uintptr_t)hit;
-    uint8_t kind[32] = {0}; int vvfast = totk_vk_view_vfix_fast_on();
-    if (vvfast) totk_pack_vfix_sparse(missing, fs->fin_kind, kind);
-    else { for (int l = 0; l < 32; l++) if (missing >> l & 1) kind[l] = fs->fin_kind[l]; }
-    uint64_t kpack = totk_pack_vfix_kind(missing, kind), vhit = 0u;
-    pthread_mutex_lock(&g_vfix_mu);
-    if (vvfast && totk_vfix_map_find(&g_vfix_map, (uint64_t)(uintptr_t)vs, missing, kpack, &vhit)) {
-        VkShaderModule m = (VkShaderModule)(uintptr_t)vhit; pthread_mutex_unlock(&g_vfix_mu);
-        if (tm) totk_vfix_memo4_put(tm, (uint64_t)(uintptr_t)vs, (uint64_t)(uintptr_t)fs, vhit);
-        return m;
+    uint8_t kind[32] = {0};
+    for (int l = 0; l < 32; l++) if (missing >> l & 1) kind[l] = fs->fin_kind[l];
+    if (create) pthread_mutex_lock(&g_vfix_mu);
+    else if (pthread_mutex_trylock(&g_vfix_mu)) return VK_NULL_HANDLE;
+    struct vk_vfix *shared = NULL;
+    for (struct vk_vfix *f = vs->vfix; f; f = f->next) {
+        if (f->fs == fs) { shared = f; break; }
+        if (f->missing == missing && !memcmp(f->kind, kind, sizeof kind)) shared = f;
     }
-    if (!vvfast || g_vfix_map.partial) for (struct vk_vfix *f = vs->vfix; f; f = f->next)
-        if (f->missing == missing && f->kind_pack == kpack) {
-            VkShaderModule m = f->mod; pthread_mutex_unlock(&g_vfix_mu);
-            if (tm) totk_vfix_memo4_put(tm, (uint64_t)(uintptr_t)vs, (uint64_t)(uintptr_t)fs, (uint64_t)(uintptr_t)m);
-            return m;
+    if (shared) {
+        /* Pending records have no module. Probes defer instead of waiting;
+           genuine builds join only this exact interface, releasing the mutex. */
+        while (!shared->mod) {
+            if (!create) { pthread_mutex_unlock(&g_vfix_mu); return VK_NULL_HANDLE; }
+            pthread_cond_wait(&g_vfix_cv, &g_vfix_mu);
         }
-    VkShaderModule mod = VK_NULL_HANDLE;
-    size_t nw = 0, no = 0; uint32_t *w = vs_words_again(vs, &nw), *o = w ? vk_spirv_add_outputs(w, nw, missing, kind, &no) : NULL;
-    if (o) {
-        VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = no * 4, .pCode = o};
-        if (vkCreateShaderModule(V.dev, &mci, NULL, &mod) != VK_SUCCESS) mod = VK_NULL_HANDLE;
-    }
-    free(w); free(o);
-    VkShaderModule out = mod ? mod : vs->mod;
+        if (shared->fs == fs) { VkShaderModule mod = shared->mod; pthread_mutex_unlock(&g_vfix_mu); return mod; }
+    } else if (!create) { pthread_mutex_unlock(&g_vfix_mu); return VK_NULL_HANDLE; }
     struct vk_vfix *f = calloc(1, sizeof *f);
+    VkShaderModule mod = shared ? shared->mod : VK_NULL_HANDLE;
     if (f) {
-        f->missing = missing; f->kind_pack = kpack; memcpy(f->kind, kind, sizeof kind); f->mod = out; f->next = vs->vfix; vs->vfix = f;
-        if (vvfast) totk_vfix_map_put(&g_vfix_map, (uint64_t)(uintptr_t)vs, missing, kpack, (uint64_t)(uintptr_t)out);
-        else g_vfix_map.partial = 1u;
+        f->fs = fs; f->missing = missing; memcpy(f->kind, kind, sizeof kind);
+        f->mod = mod; f->next = vs->vfix; vs->vfix = f;
     }
     pthread_mutex_unlock(&g_vfix_mu);
-    if (tm) totk_vfix_memo4_put(tm, (uint64_t)(uintptr_t)vs, (uint64_t)(uintptr_t)fs, (uint64_t)(uintptr_t)out);
-    static _Atomic unsigned logged;
-    if (atomic_fetch_add(&logged, 1) < 40)
-        LOGV("[varyings] vs %.16s + fs %.16s: the fragment shader reads location(s) %#x the vertex shader does not write; %s",
-             vs->key, fs->key, missing, mod ? "added as (0, 0, 0, 1)" : "could not add them (old behaviour kept)");
-    return out;
-}
-static void prog_sync_epoch(vk_prog *pr, uint64_t epoch) {
-    if (pr->xlate_epoch == epoch) return;
-    /* Shader maps and negative program caches are owned here, never by the child/worker.
-       Ready variants remain valid; only misses must resolve again after publication. */
-    for (int st = 0; st < 6; st++) {
-        int n = 0;
-        totk_alt_map_clear(&pr->alt_map[st]);
-        for (int i = 0; i < pr->nalt[st]; i++) if (!pr->alt[st][i].missing) {
-            pr->alt[st][n] = pr->alt[st][i];
-            totk_alt_map_put(&pr->alt_map[st], pr->alt[st][n].sig, (uint16_t)(n + 1));
-            n++;
-        }
-        pr->nalt[st] = n;
-        if (!pr->cur[st]) pr->cur_ok[st] = 0;
-    }
-    pr->xlate_epoch = epoch;
-}
-static int prog_resolve_stage(vk_prog *pr, int st, vk_shader **out_sh) {
-    if (!pr || !pr->has[st]) { *out_sh = NULL; return 0; }
-    uint64_t sg = stage_sig(st);
-    if (pr->cur_ok[st] && pr->cur_sig[st] == sg) { *out_sh = pr->cur[st]; return *out_sh ? 0 : -1; }
-    alt_t *hit = NULL;
-    int sfast = totk_vk_sig_fast_on();
-    if (sfast) {
-        int ai = totk_alt_map_find(&pr->alt_map[st], sg);
-        if (ai >= 0 && ai < pr->nalt[st]) hit = &pr->alt[st][ai];
-    }
-    if (!hit && (!sfast || pr->alt_map[st].overflow)) for (int i = 0; i < pr->nalt[st]; i++) if (pr->alt[st][i].sig == sg) { hit = &pr->alt[st][i]; break; }
-    if (!hit) {
-        answers_t a; answers_of(st, &a);
-        variant_list *vl = variants_of(pr->key[st]);
-        vk_shader *sh = NULL;
-        for (int i = 0; i < vl->n && !sh; i++) if (deps_match(vl->v[i].deps, &a)) sh = shader_load(vl->v[i].name, vk_nvn_early_tests(pr->ctl[st], ctl_key_len(pr->ctl[st]), st));
-        if (!sh) {
-            request_miss(pr->key[st], st, pr->ctl[st], pr->code[st], &a);
-            /* TOTK_XLATE_WAIT_MS: wait for the on-device service instead of skipping the draw. */
-            long wait_ms = miss_wait_ms();
-            if (wait_ms > 0 && vk_shader_xlate_available()) {
-                uint64_t t0 = host_now_ns(), seen = vk_shader_xlate_epoch(); int tried = 0;
-                for (unsigned spins = 0; spins < 1000000u && !sh && (host_now_ns() - t0) / 1000000 < (uint64_t)wait_ms && !vk_shader_xlate_rejected(g_miss_variant) && vk_shader_xlate_available(); spins++) {
-                    uint64_t now = vk_shader_xlate_epoch();
-                    if (now == seen && tried) { usleep(500); continue; }
-                    seen = now; tried = 1;
-                    vl = variants_of(pr->key[st]);
-                    for (int i = 0; i < vl->n && !sh; i++) if (deps_match(vl->v[i].deps, &a)) sh = shader_load(vl->v[i].name, vk_nvn_early_tests(pr->ctl[st], ctl_key_len(pr->ctl[st]), st));
-                }
-                static uint64_t waits, lost; static double total; double ms = (double)(host_now_ns() - t0) / 1e6;
-                waits++; total += ms; if (!sh) lost++;
-                if (waits <= 10 || waits % 200 == 0 || !sh) LOGV("[shader-wait] %s %s after %.1f ms (%llu waits, %.0f ms in all, %llu not translated)", g_miss_variant, sh ? "ready" : "not translated: its draws are skipped", ms, (unsigned long long)waits, total, (unsigned long long)lost);
+    if (f && !mod) {
+        size_t nw = 0, no = 0; uint32_t *w = vs_words_again(vs, &nw);
+        uint32_t *o = w ? vk_spirv_add_outputs(w, nw, missing, kind, &no) : NULL;
+        /* Insert before the shared chain: every later pass sees the replacement. */
+        free(w);
+        if (o) {
+            vk_shader copy = {.stage = 0}; memcpy(copy.key, vs->key, sizeof copy.key);
+            char *data = (char *)o; size_t length = no * 4;
+            if (!shader_postprocess(&copy, &data, &length)) {
+                VkShaderModuleCreateInfo mci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = length, .pCode = (const uint32_t *)data};
+                if (vkCreateShaderModule(V.dev, &mci, NULL, &mod) != VK_SUCCESS) mod = VK_NULL_HANDLE;
             }
+            free(data);
         }
-        if (pr->nalt[st] == pr->capalt[st]) { pr->capalt[st] = pr->capalt[st] ? 2 * pr->capalt[st] : 2; pr->alt[st] = realloc(pr->alt[st], (size_t)pr->capalt[st] * sizeof *pr->alt[st]); }
-        pr->alt[st][pr->nalt[st]++] = (alt_t){sg, sh, !sh};
-        totk_alt_map_put(&pr->alt_map[st], sg, (uint16_t)pr->nalt[st]);
-        hit = &pr->alt[st][pr->nalt[st] - 1];
+        if (!mod) mod = vs->mod;
+        pthread_mutex_lock(&g_vfix_mu);
+        f->mod = mod; pthread_cond_broadcast(&g_vfix_cv);
+        pthread_mutex_unlock(&g_vfix_mu);
     }
-    pr->cur[st] = hit->sh; pr->cur_sig[st] = sg; pr->cur_ok[st] = 1;
-    *out_sh = hit->sh;
-    return hit->sh ? 0 : -1;
+    if (!mod) mod = vs->mod;
+    if (mod != vs->mod) atomic_fetch_add(&g_vfix_patched, 1); else atomic_fetch_add(&g_vfix_fallback, 1);
+    uint64_t patched = atomic_load(&g_vfix_patched), fallback = atomic_load(&g_vfix_fallback);
+    if (patched + fallback <= 40)
+        LOGV("[varyings] vs %.16s + fs %.16s: missing=%#x %s; session shader_pairs patched=%" PRIu64 " fallback=%" PRIu64,
+             vs->key, fs->key, missing, mod != vs->mod ? "added (0, 0, 0, 1)" : "old behaviour kept", patched, fallback);
+    return mod;
 }
 int vk_prog_resolve(const prog_t *p, vk_shader *out[6]) {
     memset(out, 0, 6 * sizeof *out);

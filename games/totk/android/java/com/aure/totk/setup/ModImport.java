@@ -1,387 +1,251 @@
 package com.aure.totk.setup;
 
-import java.io.BufferedInputStream;
-import java.io.Closeable;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Set;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.zip.*;
 
-/** Android-free import of mods into <private files>/mods/<version>, where the runtime looks when the game folder has no
- * mods of its own (runtime/frontend_android.c). What is imported is a mod manager's merge as it is: a romfs/ folder,
- * which the runtime scans at start (runtime/romfs.c mods_load), and beside it an exefs/ folder, of which the IPS
- * patches of main are applied (runtime/mod_ips.h) and code modules are not loaded. Private storage keeps the mods
- * where saves are: a move or a deletion of the game data leaves them alone, and nothing else on the device can
- * change them between the import and the game.
- *
- * The picked folder or zip may hold romfs/ at its top or below one or more folders (TKMM's Merged, a mod's own
- * folder); everything outside romfs/ and exefs/ is left out, and so are desktop leftovers and a manifest.tsv (it
- * would bind the files to hashes made elsewhere). Archive paths are checked component by component and are never
- * output paths as given. The earlier mods are replaced only after the whole import was copied (two renames; the
- * earlier mods are restored if the process dies between them, and they are not kept once the new ones are in place). */
+/** Streaming import primitives adapted from PR #58; a session stages source content, never replaces the catalog. */
 final class ModImport {
-    static final String VERSION = GameBuild.VERSION, RECORD = "import.txt";
-    static final int MAX_FILES = 200_000, MAX_DEPTH = 32, MAX_PATH = 4095;
+    static final int MAX_FILES = 200_000, MAX_ENTRIES = 800_000, MAX_DEPTH = 32, MAX_PATH = 4095;
     static final long MAX_BYTES = 64L << 30, MIN_FREE = 256L << 20;
-
-    static final class Invalid extends IOException {
-        final String code;
-        Invalid(String code, String detail) { super(detail == null ? code : code + ": " + detail); this.code = code; }
+    static boolean junk(String name) { return name.startsWith(".") || name.equals("__MACOSX") || name.equalsIgnoreCase("desktop.ini") || name.equalsIgnoreCase("Thumbs.db"); }
+    static boolean required(String path) {
+        String p = path.toLowerCase(Locale.ROOT);
+        return p.endsWith(".tkcl") || p.contains("/cheats/") || p.startsWith("cheats/") || p.endsWith(".tkch") || p.endsWith(".nso") || p.endsWith(".npdm")
+                || p.endsWith(".dll") || p.endsWith(".exe") || p.endsWith(".sh") || p.endsWith(".bat") || p.endsWith(".so") || p.endsWith(".nro");
     }
-
-    /** What an import holds, and what the menu shows for the mods that are installed. */
-    static final class Summary {
-        int files, patches, ignored;
-        long bytes;
-        final List<String> modules = new ArrayList<>();   // exefs files that are neither an IPS patch nor main.npdm: not loaded
-        String source = "";
+    static final class Entry {
+        final String path, sha; final long bytes;
+        Entry(String path, String sha, long bytes) { this.path = path; this.sha = sha; this.bytes = bytes; }
     }
-
-    static File folder(File privateFiles) { return new File(privateFiles, "mods/" + VERSION); }
-
-    /** What a desktop leaves behind: the runtime's scan skips the same names (runtime/romfs_scan.h). */
-    static boolean junk(String name) {
-        return name.startsWith(".") || name.equalsIgnoreCase("desktop.ini") || name.equalsIgnoreCase("Thumbs.db");
-    }
-
-    /** One import. Entries are added under their path inside the picked folder or archive; commit() puts the result in
-     * place of the earlier mods, and close() without it leaves those as they were. */
     static final class Session implements Closeable {
-        private final File target, incoming, old;
-        private final Summary summary = new Summary();
-        private final Set<String> seen = new HashSet<>();
-        private String prefix;
-        private boolean committed;
-        private long entries, skipped;
-
-        Session(File privateFiles, String source) throws IOException {
-            target = folder(privateFiles);
-            incoming = new File(target.getPath() + ".incoming");
-            old = new File(target.getPath() + ".old");
-            recover(privateFiles);
-            if (old.exists() && !target.exists()) throw new IOException("cannot restore the earlier mods");
-            delete(old);        // a swap that was cut short after the new mods were in place
-            delete(incoming);
-            if (!incoming.mkdirs()) throw new IOException("cannot create " + incoming);
-            summary.source = source == null ? "" : source.replace('\n', ' ').replace('\r', ' ');
+        final File staging, raw;
+        final String source;
+        final ModFiles.Cancel cancel;
+        final ModFiles.Progress progress;
+        final List<Entry> files = new ArrayList<>();
+        final List<String> unsupported = new ArrayList<>();
+        private final Set<String> entries = new HashSet<>();
+        private final Set<String> directories = new HashSet<>(), outputs = new HashSet<>();
+        private final byte[] buffer = new byte[64 << 10];
+        long bytes; int ignored, count;
+        interface Mover { boolean move(File from, File to, ModLocal.Node source) throws IOException; }
+        Mover mover = (from, to, source) -> { File anchored = source == null ? from : new File(source.sourcePath); if (Files.isDirectory(anchored.toPath(), LinkOption.NOFOLLOW_LINKS)) ModFiles.move(anchored, to); else ModFiles.movePayload(anchored, to); return true; };
+        void move(File from, File to) throws IOException { mover.move(from, to, null); }
+        interface Check { void check() throws IOException; }
+        Check beforeCommit = () -> {}, afterCommit = () -> {};
+        boolean retained;
+        boolean defaultPatches = true;
+        File adoptedSource;
+        Session(File version, String source, ModFiles.Cancel cancel, ModFiles.Progress progress) throws IOException {
+            this.source = source; this.cancel = cancel; this.progress = progress;
+            ModFiles.mkdir(version); staging = new File(version, ".installing-" + ModFiles.newId()); raw = new File(staging, "raw"); ModFiles.mkdir(raw);
         }
-
-        /** Where an entry goes ("romfs/..." or "exefs/<name>"), or null when it is left out. Only an entry that is taken
-         * decides which folder the import comes from, so a leftover beside the merge cannot make a good merge "several". */
-        private String place(String path) throws Invalid {
-            String[] parts = path.replace('\\', '/').split("/");   // some Windows archivers write backslashes
-            int at = -1;
-            for (int i = 0; i < parts.length && at < 0; i++) {
-                if (parts[i].equalsIgnoreCase("romfs") || parts[i].equalsIgnoreCase("exefs")) at = i;
-                else if (junk(parts[i]) || parts[i].equals("__MACOSX")) return null;      // below a leftover folder
+        private String entry(String path, boolean directory) throws IOException {
+            cancel.check();
+            path = ModFiles.path(path);
+            if (++count > MAX_ENTRIES) throw new ModFiles.Invalid("too_many", "More than " + MAX_ENTRIES + " entries");
+            if (!entries.add(path)) throw new ModFiles.Invalid("duplicate", path);
+            String normalized = canonical(path);
+            String[] parts = normalized.split("/");
+            int content = contentAt(parts);
+            if (content >= 0 && parts.length - content - 2 > MAX_DEPTH) throw new ModFiles.Invalid("bad_path", "Content depth exceeds 32: " + path);
+            for (int i = 1; i < parts.length; i++) {
+                String parent = String.join("/", Arrays.copyOf(parts, i));
+                if (outputs.contains(parent)) throw new ModFiles.Invalid("collision", parent);
+                directories.add(parent);
             }
-            if (at < 0 || at == parts.length - 1) return null;
-            String kind = parts[at].toLowerCase(Locale.ROOT);
-            StringBuilder out = new StringBuilder(kind);
-            for (int i = at + 1; i < parts.length; i++) {
-                String part = parts[i];
-                if (part.isEmpty() || part.equals(".") || part.equals("..") || part.indexOf('\0') >= 0) throw new Invalid("bad_path", path);
-                if (junk(part)) return null;
-                out.append('/').append(part);
-            }
-            int depth = parts.length - at - 2;
-            if (depth > MAX_DEPTH || out.length() > MAX_PATH) throw new Invalid("bad_path", path);
-            String name = parts[parts.length - 1];
-            if (kind.equals("exefs") && (depth > 0 || !name.matches("[A-Za-z0-9._-]{1,96}"))) return null;   // flat, plain names (they go into the record)
-            if (kind.equals("romfs") && depth == 0 && name.equalsIgnoreCase("manifest.tsv")) return null;
-            String before = String.join("/", Arrays.copyOf(parts, at));
-            if (prefix == null) prefix = before;
-            else if (!prefix.equals(before)) throw new Invalid("several", before.isEmpty() ? prefix : before);
-            return out.toString();
-        }
-
-        private void budget() throws Invalid {
-            if (++entries > 4L * MAX_FILES) throw new Invalid("too_many", "more than " + 4L * MAX_FILES + " entries");
-            if (summary.bytes + skipped > MAX_BYTES) throw new Invalid("too_big", "more than " + (MAX_BYTES >> 30) + " GB");
-        }
-
-        /** Copy one entry (the stream is read to its end, not closed). True when it was taken; false when it is left
-         * out, and then nothing was read from the stream. */
-        boolean add(String path, InputStream in) throws IOException {
-            budget();
-            String rel = place(path);
-            if (rel == null) { summary.ignored++; return false; }
-            if (!seen.add(rel)) throw new Invalid("duplicate", rel);
-            if (seen.size() > MAX_FILES) throw new Invalid("too_many", "more than " + MAX_FILES + " files");
-            File file = new File(incoming, rel);
-            File parent = file.getParentFile();
-            if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("cannot create " + parent);
-            if (incoming.getUsableSpace() < MIN_FREE) throw new Invalid("no_space", null);
-            long size = 0;
-            // CREATE_NEW: two names the filesystem takes for one (case, normalization) are refused, not written over each other
-            try (OutputStream out = Files.newOutputStream(file.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
-                byte[] block = new byte[1 << 16];
-                for (int n; (n = in.read(block)) > 0; size += n) {
-                    if (summary.bytes + skipped + size + n > MAX_BYTES) throw new Invalid("too_big", "more than " + (MAX_BYTES >> 30) + " GB");
-                    if ((size + n) >> 26 != size >> 26 && incoming.getUsableSpace() < MIN_FREE) throw new Invalid("no_space", null);   // every 64 MB
-                    out.write(block, 0, n);
-                }
-            } catch (java.nio.file.FileAlreadyExistsException alias) {
-                throw new Invalid("duplicate", rel);
-            }
-            summary.bytes += size;
-            if (rel.startsWith("romfs/")) summary.files++;
+            if (directory) { if (outputs.contains(normalized)) throw new ModFiles.Invalid("collision", normalized); directories.add(normalized); }
             else {
-                String name = rel.substring(6);
-                if (name.toLowerCase(Locale.ROOT).endsWith(".ips")) summary.patches++;
-                else if (!name.equals("main.npdm")) summary.modules.add(name);
+                if (directories.contains(normalized)) throw new ModFiles.Invalid("collision", normalized);
+                if (!outputs.add(normalized)) throw new ModFiles.Invalid("duplicate", "Multiple source files map to " + normalized + "; romfs and romfslite use the same destination paths");
             }
-            return true;
+            return path;
         }
-
-        /** Read an entry that was left out to its end (a zip stream has to inflate it anyway), against the same size budget. */
-        void skip(InputStream in) throws IOException {
-            byte[] block = new byte[1 << 16];
-            for (int n; (n = in.read(block)) > 0; ) {
-                skipped += n;
-                if (summary.bytes + skipped > MAX_BYTES) throw new Invalid("too_big", "more than " + (MAX_BYTES >> 30) + " GB");
-            }
+        void directory(String path) throws IOException { entry(path, true); }
+        private boolean wanted(String path) {
+            String[] parts = path.split("/");
+            String lower = path.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".exe") || lower.endsWith(".dll") || lower.endsWith(".sh") || lower.endsWith(".bat") || lower.endsWith(".so")) return false;
+            for (String part : parts) if (junk(part)) return false;
+            if (contentPrefix(path) != null) return true;
+            String name = parts[parts.length - 1];
+            return name.equals("info.json") || name.endsWith(".tkproj") || name.equals("manifest.tsv");
         }
-
-        /** Put the import in place of the earlier mods and return what it holds. */
-        Summary commit() throws IOException {
-            if (summary.files == 0 && summary.patches == 0) throw new Invalid(summary.modules.isEmpty() ? "no_romfs" : "only_modules", null);
-            java.util.Collections.sort(summary.modules);
-            StringBuilder record = new StringBuilder();
-            record.append("files=").append(summary.files).append("\nbytes=").append(summary.bytes).append("\npatches=").append(summary.patches)
-                  .append("\nmodules=").append(String.join(",", summary.modules)).append("\nignored=").append(summary.ignored)
-                  .append("\nsource=").append(summary.source).append('\n');
-            Files.write(new File(incoming, RECORD).toPath(), record.toString().getBytes(StandardCharsets.UTF_8));
-            if (target.exists() && !target.renameTo(old)) throw new IOException("cannot set the earlier mods aside");
-            if (!incoming.renameTo(target)) {
-                if (old.exists() && !old.renameTo(target)) throw new IOException("cannot restore the earlier mods");
-                throw new IOException("cannot move the import into place");
-            }
-            committed = true;
-            delete(old);
-            return summary;
+        /** Migration uses durable, journalled renames; only filesystems that cannot rename need a copy. */
+        void addLegacy(String path, File source) throws IOException { ModLocal.file(source, node -> addLegacy(path, source, node)); }
+        void addLegacy(String path, File source, ModLocal.Node node) throws IOException {
+            node.regular();
+            if (!wanted(path)) { try (InputStream in = node.stream()) { add(path, in); } return; }
+            path = entry(path, false);
+            if (files.size() == MAX_FILES || node.stat.st_size > MAX_BYTES - bytes) throw new ModFiles.Invalid("too_big", "Legacy import exceeds content limits");
+            if (metadata(path) && node.stat.st_size > ModFiles.JSON_LIMIT || patch(path) && node.stat.st_size > 1 << 20) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
+            MessageDigest sha = ModFiles.digest(); long size = 0;
+            try (InputStream in = node.stream()) {
+                cancel.attach(in);
+                for (int n; (n = in.read(buffer)) != -1;) { cancel.check(); bytes += n; size += n; if (bytes > MAX_BYTES) throw new ModFiles.Invalid("too_big", path); sha.update(buffer, 0, n); progress.update("Checking legacy files", bytes, files.size(), path); }
+            } finally { cancel.attach(null); }
+            if (metadata(path) && size > ModFiles.JSON_LIMIT || patch(path) && size > 1 << 20) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
+            String digest = ModFiles.hex(sha.digest());
+            File target = ModFiles.child(raw, canonical(path)); ModFiles.mkdir(target.getParentFile());
+            boolean renamed = mover.move(source, target, node);
+            if (renamed) node.verifyMoved(target);
+            else if (!ModFiles.sha(target, cancel).equals(digest)) throw new ModFiles.Invalid("source_changed", path);
+            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(target.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) { channel.force(true); }
+            files.add(new Entry(canonical(path), digest, size));
         }
-
-        @Override public void close() { if (!committed) delete(incoming); }
+        void add(String path, InputStream in) throws IOException { add(path, in, null); }
+        private void add(String path, InputStream in, ZipEntry zip) throws IOException {
+            path = entry(path, false);
+            boolean take = wanted(path);
+            if (take && files.size() == MAX_FILES) throw new ModFiles.Invalid("too_many", "More than " + MAX_FILES + " files");
+            if (!take) { ignored++; if (unsupported.size() < 500 && required(path) && !Arrays.stream(path.split("/")).anyMatch(ModImport::junk)) unsupported.add(path); }
+            File target = take ? ModFiles.child(raw, canonical(path)) : null;
+            if (take) { ModFiles.mkdir(target.getParentFile()); space(); }
+            MessageDigest sha = ModFiles.digest(); CRC32 crc = new CRC32(); long size = 0;
+            try (java.nio.channels.FileChannel channel = take ? java.nio.channels.FileChannel.open(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS) : null;
+                 OutputStream out = take ? java.nio.channels.Channels.newOutputStream(channel) : OutputStream.nullOutputStream()) {
+                for (int n; (n = in.read(buffer)) != -1;) {
+                    cancel.check(); if (n == 0) continue;
+                    if (n > MAX_BYTES - bytes) throw new ModFiles.Invalid("too_big", "Decoded content exceeds 64 GiB");
+                    bytes += n; size += n;
+                    if ((bytes >>> 26) != ((bytes - n) >>> 26)) space();
+                    if (take && metadata(path) && size > ModFiles.JSON_LIMIT) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
+                    if (take && patch(path) && size > 1 << 20) throw new ModFiles.Invalid("patch_limit", path + " exceeds 1 MiB");
+                    out.write(buffer, 0, n); sha.update(buffer, 0, n); crc.update(buffer, 0, n);
+                    progress.update("Copying", bytes, files.size(), path);
+                }
+                if (take) channel.force(true);
+            } catch (FileAlreadyExistsException duplicate) { throw new ModFiles.Invalid("duplicate", path); }
+            if (zip != null && (size != zip.getSize() || crc.getValue() != zip.getCrc())) throw new ModFiles.Invalid("bad_zip", "CRC or size mismatch: " + path);
+            if (take) files.add(new Entry(canonical(path), ModFiles.hex(sha.digest()), size));
+        }
+        private void space() throws IOException { if (staging.getUsableSpace() < MIN_FREE) throw new ModFiles.Invalid("no_space", "Keep 256 MiB free on the selected game storage"); }
+        @Override public void close() throws IOException { if (!retained) ModFiles.delete(staging); }
     }
-
-    /** Feed a folder (reachable as files: All files access, or a test) to a session; links are not followed. */
-    static void addTree(Session session, File root) throws IOException {
-        if (!root.isDirectory()) throw new Invalid("no_romfs", root.getName());
-        walk(session, root, "", 0);
-    }
-    private static void walk(Session session, File dir, String path, int depth) throws IOException {
-        if (depth > MAX_DEPTH + 8) throw new Invalid("bad_path", path);
-        File[] children = dir.listFiles();
-        if (children == null) throw new IOException("cannot read " + dir);
-        Arrays.sort(children);
-        for (File child : children) {
-            String at = path.isEmpty() ? child.getName() : path + "/" + child.getName();
-            if (Files.isSymbolicLink(child.toPath())) continue;
-            if (child.isDirectory()) walk(session, child, at, depth + 1);
-            else if (child.isFile()) try (InputStream in = new BufferedInputStream(new FileInputStream(child))) { session.add(at, in); }
+    static boolean metadata(String path) { return path.endsWith(".json") || path.endsWith(".tkproj"); }
+    static boolean patch(String path) { String p = path.toLowerCase(Locale.ROOT); return p.endsWith(".ips") || p.endsWith(".ips32") || p.endsWith(".pchtxt"); }
+    static boolean romfs(String name) { return name.equalsIgnoreCase("romfs") || name.equalsIgnoreCase("romfslite"); }
+    static String layout(String name) { return romfs(name) ? name.toLowerCase(Locale.ROOT) : name.equalsIgnoreCase("exefs") ? "exefs" : name.equalsIgnoreCase("romfs_ext") ? "romfs_ext" : ""; }
+    static int contentAt(String[] parts) {
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].equals("options") && i + 1 < parts.length) { i += 2; continue; }
+            if (!layout(parts[i]).isEmpty()) return i;
         }
+        return -1;
     }
-
-    /** Feed a zip archive to a session, as a stream: nothing of it is kept outside the import. */
-    static void addZip(Session session, InputStream archive) throws IOException {
-        long entries = 0;
-        try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(archive))) {
-            for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
-                if (++entries > 8L * MAX_FILES) throw new Invalid("too_many", "more than " + 8L * MAX_FILES + " entries");
-                if (!entry.isDirectory() && !session.add(entry.getName(), zip)) session.skip(zip);
-            }
-        } catch (java.util.zip.ZipException | IllegalArgumentException bad) {
-            throw new Invalid("bad_zip", bad.getMessage());
-        }
-        if (entries == 0) throw new Invalid("bad_zip", "no entries");
+    static String contentPrefix(String path) {
+        String[] parts = path.split("/"); int at = contentAt(parts);
+        if (at >= 0 && at < parts.length - 1) return String.join("/", Arrays.copyOf(parts, at));
+        for (int i = 0; i < parts.length - 2; i++) if (parts[i].equals("exefs_patches")) return String.join("/", Arrays.copyOf(parts, i + 2));
+        return null;
     }
-
-    /** The mods that are installed, from the record the import wrote; null when there are none. */
-    static Summary read(File privateFiles) {
-        File record = new File(folder(privateFiles), RECORD);
-        if (!record.isFile()) return null;
-        if (record.length() > 1 << 16) return new Summary();
-        Summary s = new Summary();
+    static String canonical(String path) {
+        String[] parts = path.split("/"); int at = contentAt(parts); if (at >= 0) parts[at] = parts[at].toLowerCase(Locale.ROOT);
+        if (at >= 0 && parts[at].equals("romfslite")) parts[at] = "romfs";
+        return String.join("/", parts);
+    }
+    static void addTree(Session session, File root, boolean selectedRomfs) throws IOException {
+        addTree(session, root, selectedRomfs, false);
+    }
+    static void addTree(Session session, File root, boolean selectedRomfs, boolean legacyMoves) throws IOException {
+        ModLocal.tree(session, root, selectedRomfs, legacyMoves);
+    }
+    /** ZipFile needs seekable bytes to authenticate Unix types in the central directory before any extraction. */
+    static void addZip(Session session, InputStream source) throws IOException {
+        File archive = new File(session.staging, "source.zip");
         try {
-            for (String line : new String(Files.readAllBytes(record.toPath()), StandardCharsets.UTF_8).split("\n")) {
-                int eq = line.indexOf('=');
-                if (eq < 0) continue;
-                String key = line.substring(0, eq), value = line.substring(eq + 1);
-                switch (key) {
-                    case "files": s.files = Integer.parseInt(value); break;
-                    case "bytes": s.bytes = Long.parseLong(value); break;
-                    case "patches": s.patches = Integer.parseInt(value); break;
-                    case "ignored": s.ignored = Integer.parseInt(value); break;
-                    case "modules": if (!value.isEmpty()) s.modules.addAll(Arrays.asList(value.split(","))); break;
-                    case "source": s.source = value; break;
-                    default: break;
+            ModFiles.atomic(archive, out -> {
+              try (BufferedInputStream in = new BufferedInputStream(source)) {
+                session.cancel.attach(source);
+                in.mark(4); byte[] magic = in.readNBytes(4); in.reset();
+                if (Arrays.equals(magic, new byte[]{'T', 'K', 'P', 'K'})) throw new ModFiles.Invalid("tkcl", "Native changelogs are not full files. Export full-file output or obtain a source folder/ZIP.");
+                if (magic.length != 4 || magic[0] != 'P' || magic[1] != 'K' || magic[2] != 3 && magic[2] != 5 || magic[3] != 4 && magic[3] != 6) throw new ModFiles.Invalid("bad_zip", "Not a ZIP archive");
+                long size = 0;
+                for (int n; (n = in.read(session.buffer)) != -1;) { session.cancel.check(); size += n; if (size > MAX_BYTES) throw new ModFiles.Invalid("too_big", "Archive exceeds 64 GiB"); session.space(); out.write(session.buffer, 0, n); session.progress.update("Reading archive", size, 0, session.source); }
+              } finally { session.cancel.attach(null); }
+            });
+            checkDirectory(archive, session.cancel);
+            try (ZipFile zip = new ZipFile(archive)) {
+                for (Enumeration<? extends ZipEntry> all = zip.entries(); all.hasMoreElements();) {
+                    ZipEntry e = all.nextElement(); String path = e.getName();
+                    if (e.isDirectory()) { session.directory(path.substring(0, path.length() - 1)); continue; }
+                    try (InputStream in = zip.getInputStream(e)) { session.cancel.attach(in); session.add(path, in, e); }
+                    finally { session.cancel.attach(null); }
                 }
             }
-        } catch (IOException | NumberFormatException unreadable) { return new Summary(); }
-        return s;
+        } catch (ZipException | EOFException bad) { throw new ModFiles.Invalid("bad_zip", bad.getMessage()); }
+        finally { Files.deleteIfExists(archive.toPath()); }
     }
-
-    // ---------- the mods the game will use ----------
-    /** Where the runtime takes its mods from (runtime/frontend_android.c, in this order): TOTK_ROMFS_MODS in the game
-     * folder's totk.env (0 or empty = none); else the first mods/<version> folder that exists in the game folder (placed
-     * by hand), the app's private files (this import) and the app's shared folder (Android/data/<package>/files). */
-    static final String FROM_ENV = "env", FROM_GAME = "game", FROM_PRIVATE = "private", FROM_SHARED = "shared";
-
-    /** What the menu shows for the mods: what the runtime will load and from where. */
-    static final class Active {
-        String from = "";          // FROM_*, "" = no mods folder
-        File folder;               // the folder the runtime loads (null: none)
-        boolean off;               // totk.env sets TOTK_ROMFS_MODS to 0 or nothing
-        String layout = "";        // "manifest" (a manifest.tsv names the files), "merge" (romfs/ is scanned), "" (nothing)
-        Summary summary;           // what is in it; null when it holds no mods
-        String problem = "";       // a folder the runtime refuses at start (see runtime/romfs.c mods_load)
-        boolean importUnused;      // mods imported here, but another folder comes first
-        boolean any() { return summary != null && (summary.files > 0 || summary.patches > 0); }
-    }
-
-    /** game: the game folder (its totk.env and mods/), privateFiles: the app's files, shared: its shared folder. */
-    static Active active(File game, File privateFiles, File shared) {
-        Active a = new Active();
-        String env = game == null ? null : envValue(new File(game, "totk.env"), "TOTK_ROMFS_MODS");
-        File imported = folder(privateFiles);
-        if (env != null) {
-            a.from = FROM_ENV;
-            if (env.isEmpty() || env.equals("0")) a.off = true;
-            else a.folder = new File(env);
-        } else {
-            File[] roots = {game, privateFiles, shared};
-            String[] names = {FROM_GAME, FROM_PRIVATE, FROM_SHARED};
-            for (int i = 0; i < roots.length && a.folder == null; i++) {
-                File root = roots[i];
-                if (root == null) continue;
-                File mods = new File(root, "mods/" + VERSION);
-                if (mods.isDirectory()) { a.folder = mods; a.from = names[i]; }
+    private static int u16(RandomAccessFile f) throws IOException { return f.readUnsignedByte() | f.readUnsignedByte() << 8; }
+    private static long u32(RandomAccessFile f) throws IOException { return u16(f) | (long) u16(f) << 16; }
+    private static long u64(RandomAccessFile f) throws IOException { long lo = u32(f), hi = u32(f); if (hi > 0x7fffffffL) throw new ModFiles.Invalid("bad_zip", "ZIP64 overflow"); return lo | hi << 32; }
+    private static long extras(RandomAccessFile f, long start, int length, boolean size64, boolean compressed64, boolean offset64, long local) throws IOException {
+        long end = start + length; f.seek(start);
+        while (f.getFilePointer() < end) {
+            if (end - f.getFilePointer() < 4) throw new ModFiles.Invalid("bad_zip", "Truncated extra field");
+            int kind = u16(f), size = u16(f); long data = f.getFilePointer(), next = data + size;
+            if (next > end) throw new ModFiles.Invalid("bad_zip", "Extra field bounds");
+            if (kind == 0x000d && size > 12) throw new ModFiles.Invalid("link_or_special", "Unix ZIP link extra field");
+            if (kind == 0x756e) {
+                if (size < 14) throw new ModFiles.Invalid("bad_zip", "ASi Unix extra field");
+                f.seek(data + 4); int type = u16(f) & 0170000;
+                if (size > 14 || type != 0 && type != 0100000 && type != 0040000) throw new ModFiles.Invalid("link_or_special", "ASi Unix ZIP link extra field");
             }
-        }
-        if (a.folder != null) {
-            if (a.folder.getAbsoluteFile().equals(imported.getAbsoluteFile()) && new File(imported, RECORD).isFile()) {
-                a.summary = read(privateFiles);   // the import's own record (and where it came from)
-                a.layout = "merge";
-            } else describe(a);
-        }
-        a.importUnused = new File(imported, RECORD).isFile() && (a.folder == null || !a.folder.getAbsoluteFile().equals(imported.getAbsoluteFile()));
-        return a;
-    }
-
-    /** The last assignment of name in an env file the way the runtime reads totk.env (frontend_android.c env_line:
-     * NAME=value lines, # comments, "export ", one level of quotes), or null when it is not assigned. */
-    static String envValue(File file, String name) {
-        if (!file.isFile() || file.length() > 1 << 20) return null;
-        String found = null;
-        try {
-            for (String line : new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n")) {
-                String s = line.replaceAll("^[ \t]+", "").replaceAll("[\r\n ]+$", "");
-                if (s.isEmpty() || s.startsWith("#")) continue;
-                if (s.startsWith("export ")) s = s.substring(7);
-                int eq = s.indexOf('=');
-                if (eq <= 0 || !s.substring(0, eq).equals(name)) continue;
-                String v = s.substring(eq + 1);
-                if (v.length() >= 2 && (v.charAt(0) == '"' || v.charAt(0) == '\'') && v.charAt(v.length() - 1) == v.charAt(0)) v = v.substring(1, v.length() - 1);
-                found = v;
+            if (kind == 1 && offset64) {
+                long at = data + (size64 ? 8 : 0) + (compressed64 ? 8 : 0);
+                if (at + 8 > next) throw new ModFiles.Invalid("bad_zip", "ZIP64 entry offset");
+                f.seek(at); local = u64(f); offset64 = false;
             }
-        } catch (IOException unreadable) { return null; }
-        return found;
-    }
-
-    private static String cachedKey;
-    private static Active cachedScan;
-
-    /** What the runtime's mods_load finds in a.folder: its manifest.tsv; else romfs/manifest.tsv; else the files under
-     * romfs/ (desktop leftovers and links left out, as runtime/romfs_scan.h does); and beside it exefs/ (or, for a
-     * folder named romfs, ../exefs: runtime/mod_ips.h mod_exefs_dir), its IPS patches and code modules. */
-    private static void describe(Active a) {
-        File mods = a.folder, romfs = new File(mods, "romfs");
-        String key = mods.getAbsolutePath() + '|' + mods.lastModified() + '|' + new File(mods, "manifest.tsv").lastModified() + '|'
-                + romfs.lastModified() + '|' + new File(romfs, "manifest.tsv").lastModified();
-        synchronized (ModImport.class) {
-            if (key.equals(cachedKey)) { a.layout = cachedScan.layout; a.summary = cachedScan.summary; a.problem = cachedScan.problem; return; }
+            f.seek(next);
         }
-        Summary s = new Summary();
-        try {
-            if (exists(new File(mods, "manifest.tsv"))) { a.layout = "manifest"; manifest(new File(mods, "manifest.tsv"), s); }
-            else if (!exists(romfs)) { a.layout = ""; s = null; }
-            else if (Files.isSymbolicLink(romfs.toPath()) || !romfs.isDirectory()) { a.problem = "romfs_not_folder"; s = null; }
-            else if (exists(new File(romfs, "manifest.tsv"))) { a.layout = "manifest"; manifest(new File(romfs, "manifest.tsv"), s); }
-            else { a.layout = "merge"; scan(romfs, s, 0); }
-        } catch (IOException unreadable) { a.problem = "unreadable"; s = null; }
-        if (s != null) exefs(mods, s);
-        a.summary = s;
-        Active copy = new Active();
-        copy.layout = a.layout; copy.summary = a.summary; copy.problem = a.problem;
-        synchronized (ModImport.class) { cachedKey = key; cachedScan = copy; }
+        if (offset64) throw new ModFiles.Invalid("bad_zip", "Missing ZIP64 entry offset");
+        return local;
     }
-    private static boolean exists(File f) { return Files.exists(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS); }
-    /** manifest.tsv: name, size, sha256, original sha256 per line (runtime/romfs.c overlay_load); # comments. */
-    private static void manifest(File file, Summary s) throws IOException {
-        if (!file.canRead()) throw new IOException("cannot read " + file);
-        try (java.io.BufferedReader in = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
-            for (String line; (line = in.readLine()) != null; ) {
-                if (line.isEmpty() || line.startsWith("#")) continue;
-                String[] f = line.split("\t");
-                s.files++;
-                try { if (f.length > 1) s.bytes += Long.parseLong(f[1]); } catch (NumberFormatException bad) { }
+    private static void checkDirectory(File archive, ModFiles.Cancel cancel) throws IOException {
+        try (RandomAccessFile f = new RandomAccessFile(archive, "r")) {
+            long end = -1;
+            for (long p = f.length() - 22, min = Math.max(0, p - 65535); p >= min; p--) {
+                f.seek(p); if (u32(f) == 0x06054b50L) { f.seek(p + 20); if (p + 22 + u16(f) == f.length()) { end = p; break; } }
             }
+            if (end < 0) throw new ModFiles.Invalid("bad_zip", "Missing end directory");
+            f.seek(end + 4); if (u16(f) != 0 || u16(f) != 0) throw new ModFiles.Invalid("bad_zip", "Split archives unsupported");
+            long diskCount = u16(f), count = u16(f), size = u32(f), start = u32(f), directoryEnd = end;
+            if (count == 65535 || size == 0xffffffffL || start == 0xffffffffL) {
+                if (end < 20) throw new ModFiles.Invalid("bad_zip", "Missing ZIP64 locator");
+                f.seek(end - 20); if (u32(f) != 0x07064b50L || u32(f) != 0) throw new ModFiles.Invalid("bad_zip", "ZIP64 locator");
+                long z64 = u64(f); if (u32(f) != 1 || z64 > end - 56) throw new ModFiles.Invalid("bad_zip", "ZIP64 bounds");
+                f.seek(z64); if (u32(f) != 0x06064b50L) throw new ModFiles.Invalid("bad_zip", "ZIP64 directory");
+                long recordSize = u64(f); if (recordSize < 44 || z64 + 12 + recordSize != end - 20) throw new ModFiles.Invalid("bad_zip", "ZIP64 size");
+                f.seek(z64 + 16); if (u32(f) != 0 || u32(f) != 0) throw new ModFiles.Invalid("bad_zip", "Split ZIP64");
+                diskCount = u64(f); count = u64(f); size = u64(f); start = u64(f); directoryEnd = z64;
+            }
+            if (count == 0 || count > MAX_ENTRIES || diskCount != count || start < 0 || size > 256L << 20 || start > directoryEnd || size != directoryEnd - start)
+                throw new ModFiles.Invalid("bad_zip", "Directory bounds or entry limit");
+            f.seek(start);
+            for (long i = 0; i < count; i++) {
+                cancel.check(); long at = f.getFilePointer();
+                if (at > directoryEnd - 46 || u32(f) != 0x02014b50L) throw new ModFiles.Invalid("bad_zip", "Central entry");
+                int made = u16(f); f.seek(at + 8); int flags = u16(f); if ((flags & 1) != 0) throw new ModFiles.Invalid("bad_zip", "Encrypted archive");
+                f.seek(at + 28); int name = u16(f), extra = u16(f), comment = u16(f), disk = u16(f); f.seek(at + 38); long attrs = u32(f);
+                int type = (int) (attrs >>> 16) & 0170000;
+                if (disk != 0 || (made >>> 8 == 3 && type != 0 && type != 0100000 && type != 0040000)) throw new ModFiles.Invalid("link_or_special", "Archive entry " + i);
+                long next = at + 46 + name + extra + comment; if (next > directoryEnd || name == 0) throw new ModFiles.Invalid("bad_zip", "Entry length");
+                f.seek(at + 20); boolean compressed64 = u32(f) == 0xffffffffL, size64 = u32(f) == 0xffffffffL;
+                f.seek(at + 42); long local = u32(f);
+                local = extras(f, at + 46 + name, extra, size64, compressed64, local == 0xffffffffL, local);
+                if (local > start - 30) throw new ModFiles.Invalid("bad_zip", "Local entry bounds");
+                f.seek(local); if (u32(f) != 0x04034b50L) throw new ModFiles.Invalid("bad_zip", "Local entry");
+                f.seek(local + 26); int localName = u16(f), localExtra = u16(f);
+                if (local + 30 + localName + localExtra > start) throw new ModFiles.Invalid("bad_zip", "Local extra bounds");
+                extras(f, local + 30 + localName, localExtra, false, false, false, 0);
+                f.seek(next);
+            }
+            if (f.getFilePointer() != directoryEnd) throw new ModFiles.Invalid("bad_zip", "Directory trailing data");
         }
     }
-    private static void scan(File dir, Summary s, int depth) throws IOException {
-        File[] children = dir.listFiles();
-        if (children == null) throw new IOException("cannot read " + dir);
-        for (File child : children) {
-            if (junk(child.getName()) || Files.isSymbolicLink(child.toPath())) continue;
-            if (child.isDirectory()) { if (depth < MAX_DEPTH + 8) scan(child, s, depth + 1); }
-            else if (child.isFile()) { s.files++; s.bytes += child.length(); }
-        }
-    }
-    private static void exefs(File mods, Summary s) {
-        File dir = new File(mods, "exefs");
-        if (!dir.isDirectory() && mods.getName().equals("romfs") && mods.getParentFile() != null) dir = new File(mods.getParentFile(), "exefs");
-        String[] names = dir.isDirectory() ? dir.list() : null;
-        if (names == null) return;
-        Arrays.sort(names);
-        for (String name : names) {
-            if (junk(name) || name.equals("main.npdm")) continue;
-            if (name.toLowerCase(Locale.ROOT).endsWith(".ips")) s.patches++;
-            else s.modules.add(name);
-        }
-    }
-
-    /** After an import that died between its two renames only <version>.old is left: put those earlier mods back.
-     * Call it with the game lock held or while no import can run (the menu does, before it reads the record). */
-    static void recover(File privateFiles) {
-        File target = folder(privateFiles), old = new File(target.getPath() + ".old");
-        if (old.exists() && !target.exists()) old.renameTo(target);
-    }
-
-    /** Remove the imported mods (and what an interrupted import left). False when something could not be deleted. */
-    static boolean remove(File privateFiles) {
-        File target = folder(privateFiles), incoming = new File(target.getPath() + ".incoming"), old = new File(target.getPath() + ".old");
-        delete(target); delete(incoming); delete(old);
-        return !target.exists() && !incoming.exists() && !old.exists();
-    }
-
-    private static void delete(File file) {
-        if (!Files.isSymbolicLink(file.toPath())) {
-            File[] children = file.listFiles();
-            if (children != null) for (File child : children) delete(child);
-        }
-        file.delete();
-    }
+    private ModImport() { }
 }

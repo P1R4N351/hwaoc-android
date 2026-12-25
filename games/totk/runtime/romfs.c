@@ -6,9 +6,11 @@
 #include "fs_host.h"
 #include "romfs_path.h"
 #include "romfs_scan.h"
-#include "mod_ips.h"   /* mod_exefs_dir */
 #include "host_os.h"   /* SHA-256: CommonCrypto on Darwin */
 #include "totk_drs.h"
+#include "mod_runtime.h"
+#include "mod_romfs.h"
+#include "mod_romfs_settings.h"
 #if !defined(__APPLE__)
 #define st_mtimespec st_mtim   /* Linux spells the nanosecond modification time st_mtim */
 #endif
@@ -75,7 +77,7 @@ static int romfs_fast_on(void){static _Atomic int mode=-1;int v=atomic_load_expl
    A line whose original SHA-256 is "-" adds a file the RomFS lacks (issue #48: The Second Quest adds 874): it is numbered
    after the RomFS's own files (file_count + k, k in path order, added[]), opens and reads like a replacement, and its
    folders exist for runtime_romfs_entry_type. The RomFS has no directory listing here, so nothing else needs to know. */
-typedef struct { uint64_t index,size; char *path; dev_t dev; ino_t ino; struct timespec mtime; char *name; const uint8_t *memory; } Overlay;
+typedef struct { uint64_t index,size; char *path; dev_t dev; ino_t ino; struct timespec mtime; char *name; const uint8_t *memory; int managed,rootfd; size_t priority; const char *owner; struct timespec ctime; } Overlay;
 static Overlay *overlays; /* sorted by RomFS index after overlay_init */
 static size_t noverlay,overlay_cap;
 #define ADDED UINT64_MAX   /* an added file's index until overlay_init numbers it */
@@ -200,124 +202,140 @@ static void sha_range(int fd,uint64_t offset,uint64_t size,const char *expected,
  if(strcmp(hex,expected)){fprintf(stderr,"[totk] RomFS overlay: %s SHA-256 %s, manifest says %s\n",what,hex,expected);runtime_fail("RomFS overlay integrity mismatch");}
 }
 static uint64_t lower(const char *name);
+static const ModPlanItem *overlay_managed;
+static size_t overlay_priority,managed_inventory;
+static unsigned managed_builtins;
 static int path_ok(const char *p);
-static void record_write_text(const char *path,const char *text) {   /* tmp + rename; best effort */
- char tmp[4300];if(snprintf(tmp,sizeof(tmp),"%s.%ld.tmp",path,(long)getpid())>=(int)sizeof(tmp))return;
- FILE *f=fopen(tmp,"w");if(!f)return;int ok=fputs(text,f)>=0;ok=fclose(f)==0&&ok;if(ok){if(rename(tmp,path)!=0)unlink(tmp);}else unlink(tmp);
+/* Adapted from upstream PR #54. Reuse a full overlay verification only while
+   its manifest entries, opened files, base image parts and index still match. */
+static void overlay_identity_begin(host_sha256_ctx *identity) {
+ host_sha256_init(identity);
+ host_sha256_update(identity,ROMFS_INDEX_SHA256,65);
+ host_sha256_update(identity,&nchunks,sizeof nchunks);
+ for(unsigned i=0;i<(nchunks?nchunks:1);i++){
+  struct stat st;
+  need(fstat(nchunks?chunk_fds[i]:image_fd,&st)==0&&S_ISREG(st.st_mode),"RomFS overlay base image stat");
+  RomfsProof proof=proof_for(&st);
+  host_sha256_update(identity,&proof,sizeof proof);
+ }
 }
-/* A checked overlay is not hashed again while nothing about it changed: Second Wind's 3,937 files made every start hash
-   4.1 GB (17-28 s of black screen on the AYN Thor, long enough to be taken for a hang and for Android to kill a start,
-   2026-11-16). The record is a SHA-256 over the manifest's lines and each named file's size, modification time, inode and
-   device, kept beside the RomFS proof (TOTK_ROMFS_PROOF_DIR): the same shortcut romfs_proof.h takes for the image, not a
-   fresh integrity proof. TOTK_ROMFS_VERIFY=full hashes again; any change to the manifest or a file does too. */
-static int overlay_identity(const char *dir,char hex[65]) {
- char path[4096];if(snprintf(path,sizeof(path),"%s/manifest.tsv",dir)>=(int)sizeof(path))return 0;FILE *m=fopen(path,"r");if(!m)return 0;
- host_sha256_ctx c;host_sha256_init(&c);char line[8192];int ok=1;
- while(ok&&fgets(line,sizeof(line),m)){
-  if(line[0]=='#'||line[0]=='\n')continue;char name[4096];if(sscanf(line,"%4095[^\t]",name)!=1){ok=0;break;}
-  char file[8200];struct stat st;if(snprintf(file,sizeof(file),"%s/%s",dir,name)>=(int)sizeof(file)||stat(file,&st)!=0){ok=0;break;}
-  char id[160];int n=snprintf(id,sizeof(id),"\t%lld\t%lld.%09ld\t%llu\t%llu\n",(long long)st.st_size,(long long)st.st_mtimespec.tv_sec,(long)st.st_mtimespec.tv_nsec,(unsigned long long)st.st_ino,(unsigned long long)st.st_dev);
-  host_sha256_update(&c,line,strlen(line));host_sha256_update(&c,id,(size_t)n);}
- fclose(m);uint8_t d[32];host_sha256_final(&c,d);for(unsigned i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",d[i]);return ok;
+static int overlay_read_proof(const char *dir,const char *name,uint8_t digest[32]) {
+ char path[4096];
+ if(snprintf(path,sizeof path,"%s/%s",dir,name)>=(int)sizeof path)return 0;
+ int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+ if(fd<0)return 0;
+ struct stat st;
+ int ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size==32&&read(fd,digest,32)==32;
+ close(fd);
+ return ok;
 }
-static int overlay_record_path(const char *dir,char *out,size_t cap) {
- const char *pd=getenv("TOTK_ROMFS_PROOF_DIR");if(!pd||!*pd)return 0;
- host_sha256_ctx c;host_sha256_init(&c);host_sha256_update(&c,dir,strlen(dir));uint8_t d[32];host_sha256_final(&c,d);
- char tag[17];for(unsigned i=0;i<8;i++)snprintf(tag+i*2,3,"%02x",d[i]);
- return snprintf(out,cap,"%s/.overlay-verified-v1-%s",pd,tag)<(int)cap;
-}
-static void overlay_load(const char *dir,int required) {
- char path[4096];need(snprintf(path,sizeof(path),"%s/manifest.tsv",dir)<(int)sizeof(path),"RomFS overlay path");FILE *m=fopen(path,"r");
- if(!m&&required){fprintf(stderr,"[totk] RomFS overlay: %s missing; build it with scripts/make_output_res_overlay.py <w>x<h>\n",path);runtime_fail("true-2K HeapDef overlay missing (make romfs-patches-out OUTPUT_RES=<w>x<h>)");}
- if(!m){fprintf(stderr,"[totk] RomFS overlay: none (%s)\n",path);return;}
- char line[8192];size_t first=noverlay;uint64_t hashed=0,t0=runtime_now_ns();
- char ident[65]="",saved[65]="",record[4200]="";int trusted=0;const char *vf=getenv("TOTK_ROMFS_VERIFY");
- if(overlay_identity(dir,ident)&&overlay_record_path(dir,record,sizeof(record))&&!(vf&&!strcmp(vf,"full"))){
-  FILE *r=fopen(record,"r");if(r){if(fgets(saved,sizeof(saved),r)&&!strcmp(saved,ident))trusted=1;fclose(r);}}
+enum OverlayPass { OVERLAY_IDENTIFY, OVERLAY_VERIFY, OVERLAY_REUSE };
+static uint64_t overlay_walk(FILE *m,const char *dir,enum OverlayPass pass,host_sha256_ctx *identity) {
+ char line[8192];size_t first=noverlay,rows=0;uint64_t hashed=0;
  while(fgets(line,sizeof(line),m)){
   if(line[0]=='#'||line[0]=='\n')continue;char name[4096],sha[65],orig[65];unsigned long long size=0;
-  need(sscanf(line,"%4095[^\t]\t%llu\t%64[0-9a-f]\t%64[0-9a-f-]",name,&size,sha,orig)==4&&strlen(sha)==64&&(strlen(orig)==64||!strcmp(orig,"-")),"RomFS overlay manifest line");
+  if(overlay_managed){
+   char parsed[8192];strcpy(parsed,line);ModRomfsRow row;const char *why=mods_romfs_row(parsed,&row);
+   if(why){ModError error;mods_error(&error,"manifest_syntax",overlay_managed,why);runtime_mods_fail(&error);}
+   strcpy(name,row.path);strcpy(sha,row.sha);strcpy(orig,row.original);size=row.size;
+   need(++rows<=MOD_PLAN_FILES,"[mods] aggregate RomFS inventory exceeds 200000 files");
+   ModError conflict;
+   if(mods_romfs_conflict(name,managed_builtins,overlay_managed->id,&conflict)){conflict.source=overlay_managed->path;runtime_mods_fail(&conflict);}
+   char parent[4096];strcpy(parent,name);
+   for(char *s=parent;(s=strchr(s,'/'))!=NULL;s++){*s=0;uint64_t k=lower(parent);int conflict=k<file_count&&!strcmp(entry_name(entry(k)),parent);*s='/';need(!conflict,"[mods] RomFS parent is an original file");}
+   size_t nn=strlen(name);if(nn+1<sizeof parent){memcpy(parent,name,nn);strcpy(parent+nn,"/");uint64_t k=lower(parent);need(!(k<file_count&&!strncmp(entry_name(entry(k)),parent,nn+1)),"[mods] RomFS file replaces an original directory");}
+  }else need(sscanf(line,"%4095[^\t]\t%llu\t%64[0-9a-f]\t%64[0-9a-f-]",name,&size,sha,orig)==4&&strlen(sha)==64&&(strlen(orig)==64||!strcmp(orig,"-")),"RomFS overlay manifest line");
   need(path_ok(name),"RomFS overlay path");uint64_t i=lower(name);int known=i<file_count&&!strcmp(entry_name(entry(i)),name),add=!strcmp(orig,"-");
   if(!known&&!add){fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv names %s, which the RomFS lacks; a new file has \"-\" as its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay names a file the RomFS lacks");}
   if(known&&add){fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay adds a file the RomFS already has");}
-  Entry e={0};if(known){e=entry(i);if(!trusted)sha_range(image_fd,e.offset,e.size,orig,"original");}else i=ADDED;
-  char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");int fd=open(file,O_RDONLY|O_CLOEXEC);struct stat st;
-  need(fd>=0&&fstat(fd,&st)==0&&(uint64_t)st.st_size==size,"RomFS overlay file missing or wrong size");if(!trusted)sha_range(fd,0,size,sha,name);close(fd);
-  if(!trusted)hashed+=e.size+size;
+  Entry e={0};if(known)e=entry(i);else i=ADDED;
+  char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");
+  int fd=overlay_managed?mods_openat(overlay_managed->fd,name,0):open(file,O_RDONLY|O_CLOEXEC|O_NONBLOCK);struct stat st;
+  need(fd>=0&&fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&(uint64_t)st.st_size==size,"RomFS overlay file missing or wrong size");
+  if(pass==OVERLAY_VERIFY){
+   if(known)sha_range(image_fd,e.offset,e.size,orig,"original");
+   sha_range(fd,0,size,sha,name);
+   hashed+=e.size+size;
+  }
+  if(identity){
+   RomfsProof proof=romfs_proof_for(&st,sha);
+   if(pass==OVERLAY_VERIFY){
+    struct stat after;
+    need(fstat(fd,&after)==0,"RomFS overlay file stat after hash");
+    RomfsProof finished=romfs_proof_for(&after,sha);
+    need(proof_equal(&proof,&finished),"RomFS overlay changed during verification");
+   }
+   host_sha256_update(identity,line,strlen(line)+1);
+   host_sha256_update(identity,&proof,sizeof proof);
+  }
+  if(overlay_managed){struct stat after;need(!fstat(fd,&after)&&mods_stat_equal(&st,&after),"[mods] RomFS payload changed during verification");}
+  close(fd);
+  if(pass==OVERLAY_IDENTIFY)continue;
   if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
-  char *copy=strdup(file),*rel=strdup(name);need(copy&&rel,"RomFS overlay path copy");overlays[noverlay++]=(Overlay){i,size,copy,st.st_dev,st.st_ino,st.st_mtimespec,rel,NULL};
+  if(overlay_managed)need(++managed_inventory<=MOD_PLAN_FILES,"[mods] aggregate RomFS inventory exceeds 200000 files");
+  char *copy=strdup(file),*rel=strdup(name);need(copy&&rel,"RomFS overlay path copy");
+  overlays[noverlay++]=(Overlay){.index=i,.size=size,.path=copy,.dev=st.st_dev,.ino=st.st_ino,.mtime=st.st_mtimespec,.name=rel,
+   .managed=overlay_managed!=NULL,.rootfd=overlay_managed?overlay_managed->fd:-1,.priority=overlay_priority,.owner=overlay_managed?overlay_managed->id:NULL,.ctime=st.MOD_CTIM};
   if(noverlay-first<=16)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) %s\n",name,size,add?"is added":"replaces the original");
  }
- fclose(m);
+ need(!ferror(m),"read RomFS overlay manifest");
  if(noverlay-first>16)fprintf(stderr,"[totk] RomFS overlay: %zu files from %s (%zu more not listed)\n",noverlay-first,dir,noverlay-first-16);
- if(noverlay>first&&trusted)fprintf(stderr,"[totk] RomFS overlay: %s unchanged since its last full check, %zu files (sizes and identities compared in %.2f s; TOTK_ROMFS_VERIFY=full hashes again)\n",dir,noverlay-first,(runtime_now_ns()-t0)/1e9);
- else if(noverlay>first)fprintf(stderr,"[totk] RomFS overlay: %s checked, %zu files, %.1f MB hashed in %.2f s\n",dir,noverlay-first,hashed/1048576.0,(runtime_now_ns()-t0)/1e9);
- if(noverlay>first&&!trusted&&*ident&&*record)record_write_text(record,ident);
+ return hashed;
 }
-/* A mods folder that has no manifest.tsv but holds a romfs/ folder is a mod manager's merged output (TKMM writes romfs/
-   and exefs/ side by side; copy both into <data>/mods/<version>). Every file under romfs/ is served under its RomFS path:
-   it replaces the original of that path, or is added when the RomFS has none. Nothing is hashed, so thousands of files
-   cost one lstat each, and there is no original hash to compare: the manager merged against the player's own dump. The
-   open-time identity check is the one a manifest's files get. Desktop leftovers (dot entries, desktop.ini, Thumbs.db),
-   links and names no RomFS path can have are left out; the walk never leaves the folder (romfs_scan.h). A file one of
-   this build's own overlays already replaces (the true-2K HeapDef, the quick-menu timing) stops the start, as two
-   manifests would: either copy alone would drop what the other needs (the mod's heap sizes, the build's), so the log
-   names the file and both ways out. Paths are case-sensitive: a file whose path differs from the RomFS's only in case
-   counts as added and the game never opens it, so the first added paths are logged. */
-typedef struct { size_t first,replaced,added;uint64_t bytes; } ModScan;
-static int scan_visit(void *user,const char *rel,const char *file,const struct stat *st) {
- ModScan *s=user;uint64_t i=lower(rel);int known=i<file_count&&!strcmp(entry_name(entry(i)),rel);
- if(known)for(size_t k=0;k<s->first;k++)if(overlays[k].index==i){
-  fprintf(stderr,"[totk] RomFS mods: %s replaces %s, which this build already replaces with its own %s. Remove that file from the mods folder, or turn off the option that needs the build's copy (a 2560x1440 output or a scene above 1600x900 for the HeapDef; TOTK_ROMFS_PATCHES=0 for the build's patches)\n",file,rel,overlays[k].path);
-  runtime_fail("RomFS mods: the merge replaces a file this build replaces itself (see the log)");}
- if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
- char *copy=strdup(file),*name=strdup(rel);need(copy&&name,"RomFS overlay path copy");
- overlays[noverlay++]=(Overlay){known?i:ADDED,(uint64_t)st->st_size,copy,st->st_dev,st->st_ino,st->st_mtimespec,name,NULL};
- if(known)s->replaced++;else if(s->added++<8)fprintf(stderr,"[totk] RomFS mods: %s is added (the RomFS has no file of that path)\n",rel);
- s->bytes+=(uint64_t)st->st_size;return 0;
-}
-/* exefs/ beside romfs/: code mods. IPS patches of main are applied by the game patches (mod_ips.h). Code modules
-   (subsdk files, exlaunch mods) are not loaded: the loader maps the three rewritten modules only, so naming what is
-   there explains a mod whose code half is missing. */
-static void mods_exefs_note(const char *mods) {
- char p[4200],names[256]="";if(!mod_exefs_dir(mods,p,sizeof(p)))return;DIR *d=opendir(p);if(!d)return;
- unsigned count=0;size_t used=0;struct dirent *e;
- while((e=readdir(d))){size_t len=strlen(e->d_name);
-  if(romfs_scan_junk(e->d_name)||!strcmp(e->d_name,"main.npdm")||(len>4&&!strcasecmp(e->d_name+len-4,".ips")))continue;
-  if(count++<6){int n=snprintf(names+used,sizeof(names)-used,"%s%.40s",used?", ":"",e->d_name);if(n>0&&(size_t)n<sizeof(names)-used)used+=(size_t)n;}}
- closedir(d);
- if(count)fprintf(stderr,"[totk] RomFS mods: %s holds %u code mod file%s (%s%s) that this port does not load: RomFS files and IPS patches of main are used, so a mod that needs a code module may misbehave\n",p,count,count==1?"":"s",names,count>6?", ...":"");
-}
-/* 1 when dir holds a manifest.tsv, which is then loaded and decides everything: a manifest that is there but cannot be
-   read or parsed stops the start and never falls back to scanning, and one without lines means no mod. */
-static int mods_manifest(const char *dir) {
- char p[4200];struct stat st;need(snprintf(p,sizeof(p),"%s/manifest.tsv",dir)<(int)sizeof(p),"RomFS mods path");
- if(lstat(p,&st))return 0;
- if(access(p,R_OK)){fprintf(stderr,"[totk] RomFS mods: %s cannot be read: %s\n",p,strerror(errno));runtime_fail("RomFS mods: manifest.tsv is there but cannot be read (see the log)");}
- overlay_load(dir,0);return 1;
-}
-/* The mods folder, in this order: its manifest.tsv (loose files under their RomFS paths); the manifest.tsv inside its
-   romfs/ folder (a merge someone wrote a manifest for: paths relative to romfs/); else romfs/ is scanned. */
-static void mods_load(const char *mods) {
- char p[4200];struct stat st;
- if(mods_manifest(mods)){mods_exefs_note(mods);return;}
- need(snprintf(p,sizeof(p),"%s/romfs",mods)<(int)sizeof(p),"RomFS mods path");
- if(lstat(p,&st)){overlay_load(mods,0);return;}   /* neither a manifest nor romfs/: logs "none" */
- if(!S_ISDIR(st.st_mode)){fprintf(stderr,"[totk] RomFS mods: %s is not a folder (a link is not followed); copy the merged romfs folder itself there\n",p);runtime_fail("RomFS mods: romfs is not a folder (see the log)");}
- if(mods_manifest(p)){mods_exefs_note(mods);return;}
- ModScan s={.first=noverlay};RomfsScanCounts c;uint64_t t0=runtime_now_ns();
- if(romfs_scan_tree(p,scan_visit,&s,&c)){fprintf(stderr,"[totk] RomFS mods: reading %s failed: %s\n",p,strerror(errno));runtime_fail("RomFS mods folder could not be read (see the log)");}
- if(s.added>8)fprintf(stderr,"[totk] RomFS mods: %zu more added files not listed\n",s.added-8);
- fprintf(stderr,"[totk] RomFS mods: %s scanned (no manifest.tsv): %zu files replace originals, %zu added; skipped %lu desktop leftovers, %lu links or special files, %lu invalid names; %.1f MB in %.2f s\n",
-  p,s.replaced,s.added,c.junk,c.special,c.invalid,s.bytes/1048576.0,(runtime_now_ns()-t0)/1e9);
- mods_exefs_note(mods);
+static void overlay_load(const char *dir,int required) {
+ char path[4096];need(snprintf(path,sizeof(path),"%s/manifest.tsv",dir)<(int)sizeof(path),"RomFS overlay path");
+ FILE *m=overlay_managed?NULL:fopen(path,"r");
+ if(overlay_managed){int fd=mods_openat(overlay_managed->fd,"manifest.tsv",0);if(fd>=0){m=fdopen(fd,"r");if(!m)close(fd);}need(m!=NULL,"[mods] selected manifest is missing or unsafe");}
+ if(!m&&required){fprintf(stderr,"[totk] RomFS overlay: %s missing; build it with scripts/make_output_res_overlay.py <w>x<h>\n",path);runtime_fail("true-2K HeapDef overlay missing (make romfs-patches-out OUTPUT_RES=<w>x<h>)");}
+ if(!m){fprintf(stderr,"[totk] RomFS overlay: none (%s)\n",path);return;}
+ struct stat manifest_before={0};
+ if(overlay_managed&&(!mods_hash_fd(fileno(m),overlay_managed->digest,1u<<30,host_sha256_fd_hex)||fstat(fileno(m),&manifest_before))){
+  ModError error;mods_error(&error,"manifest_digest",overlay_managed,"selected manifest changed before verification");runtime_mods_fail(&error);
+ }
+ const char *proof_dir=getenv("TOTK_ROMFS_PROOF_DIR"),*verify=getenv("TOTK_ROMFS_VERIFY");
+ int cache=proof_dir&&*proof_dir, reuse=0;
+ char key[65],record[96];uint8_t saved[32];host_sha256_ctx base,identity;
+ uint64_t started=runtime_now_ns();
+ if(cache){
+  host_sha256_hex(dir,strlen(dir),key);
+  snprintf(record,sizeof record,".overlay-verified-v1-%s",key);
+  overlay_identity_begin(&base);
+  if((!verify||strcmp(verify,"full"))&&overlay_read_proof(proof_dir,record,saved)){
+   uint8_t candidate[32];identity=base;
+   overlay_walk(m,dir,OVERLAY_IDENTIFY,&identity);
+   host_sha256_final(&identity,candidate);
+   reuse=!memcmp(candidate,saved,sizeof saved);
+   need(fseek(m,0,SEEK_SET)==0,"rewind RomFS overlay manifest");
+  }
+  identity=base;
+ }
+ size_t first=noverlay;
+ uint64_t hashed=overlay_walk(m,dir,reuse?OVERLAY_REUSE:OVERLAY_VERIFY,cache?&identity:NULL);
+ if(overlay_managed){struct stat after;if(fstat(fileno(m),&after)||!mods_stat_equal(&manifest_before,&after)||!mods_hash_fd(fileno(m),overlay_managed->digest,1u<<30,host_sha256_fd_hex)){
+  ModError error;mods_error(&error,"manifest_digest",overlay_managed,"selected manifest changed during verification");runtime_mods_fail(&error);
+ }}
+ fclose(m);
+ if(cache&&(reuse||noverlay>first)){
+  uint8_t digest[32],base_before[32],base_after[32];
+  host_sha256_final(&identity,digest);
+  host_sha256_final(&base,base_before);
+  overlay_identity_begin(&base);host_sha256_final(&base,base_after);
+  need(!memcmp(base_before,base_after,sizeof base_before),"RomFS overlay base image changed during verification");
+  if(reuse)need(!memcmp(saved,digest,sizeof saved),"RomFS overlay changed during verification");
+  else record_write(proof_dir,record,digest,sizeof digest);
+ }
+ if(noverlay>first){
+  double seconds=(runtime_now_ns()-started)/1e9;
+  if(reuse)fprintf(stderr,"[totk] RomFS overlay: %s unchanged; reused SHA-256 verification (%zu files in %.2f s)\n",dir,noverlay-first,seconds);
+  else fprintf(stderr,"[totk] RomFS overlay: %s checked, %zu files, %.1f MB hashed in %.2f s\n",dir,noverlay-first,hashed/1048576.0,seconds);
+ }
 }
 static int overlay_order(const void *a,const void *b) {uint64_t x=((const Overlay *)a)->index,y=((const Overlay *)b)->index;return (x>y)-(x<y);}
 static int added_order(const void *a,const void *b) {const Overlay *x=*(Overlay *const *)a,*y=*(Overlay *const *)b;return strcmp(x->name,y->name);}
-/* Number the added files in path order after the RomFS's own (file_count + k); two overlays adding one path stop the start. */
+/* Number only unique winning additions, in deterministic path order. */
 static void added_init(void) {
- Overlay **list=NULL;for(size_t k=0;k<noverlay;k++)if(overlays[k].index==ADDED){list=realloc(list,(nadded+1)*sizeof(*list));need(list!=NULL,"RomFS added files");list[nadded++]=&overlays[k];}
- if(!nadded)return;
+ Overlay **list=malloc((noverlay?noverlay:1)*sizeof *list);need(list!=NULL,"RomFS added files");for(size_t k=0;k<noverlay;k++)if(overlays[k].index==ADDED)list[nadded++]=&overlays[k];
+ if(!nadded){free(list);return;}
  qsort(list,nadded,sizeof(*list),added_order);added=malloc(nadded*sizeof(*added));need(added!=NULL,"RomFS added files");
  for(size_t k=0;k<nadded;k++){
   if(k&&!strcmp(list[k]->name,list[k-1]->name)){fprintf(stderr,"[totk] RomFS overlay: %s and %s both add %s\n",list[k-1]->path,list[k]->path,list[k]->name);runtime_fail("RomFS overlay: two overlays add the same file (see the log; remove it from one of the manifests)");}
@@ -381,6 +399,21 @@ static void drs_init(const char *romfs_dir) {
  fprintf(stderr,"[totk] DRS handheld minimum 0.8 -> %.9g applied once in memory; .9 step/other ladders/thresholds preserved, 292 members, %u decompressed bytes, %zu packed bytes, dictionary ID 3; original/template/member SHA-256 checked\n",(double)scale,TOTK_DRS_TEMPLATE_SIZE,size);
 #endif
 }
+static void managed_resolve(void) {
+ ModFileChoice *choices=malloc((managed_inventory?managed_inventory:1)*sizeof *choices);
+ uint8_t *keep=calloc(noverlay?noverlay:1,1);need(choices&&keep,"[mods] RomFS winner index");
+ size_t n=0;for(size_t k=0;k<noverlay;k++){
+  Overlay *o=&overlays[k];if(!o->managed){keep[k]=1;continue;}
+  choices[n++]=(ModFileChoice){o->name,o->owner,o->priority,k};
+ }
+ ModError error={0};if(mods_choices_sort(choices,n,runtime_mods_plan(),&error))runtime_mods_fail(&error);
+ for(size_t i=0;i<n;i++){
+  if(!i||strcmp(choices[i-1].path,choices[i].path))keep[choices[i].slot]=1;
+  else fprintf(stderr,"[mods] code=romfs_shadowed file=%s winner=%s shadowed=%s\n",choices[i].path,choices[mods_choice_lower(choices,n,choices[i].path)].owner,choices[i].owner);
+ }
+ size_t out=0;for(size_t k=0;k<noverlay;k++){if(keep[k])overlays[out++]=overlays[k];else{free(overlays[k].path);free(overlays[k].name);}}
+ noverlay=out;free(choices);free(keep);
+}
 /* TOTK_ROMFS_PATCHES (default extracted/<version>/romfs-patches; 0 = none); with a true-2K output bigger than 1920x1080
    also <TOTK_ROMFS_PATCHES_OUT, default extracted/<version>/romfs-patches-out>/<w>x<h> (the HeapDef sizes,
    scripts/make_output_res_overlay.py); then the player's mods in TOTK_ROMFS_MODS (0 = none). */
@@ -395,7 +428,19 @@ static void overlay_init(const char *romfs_dir) {
   if(access(m,R_OK)){fprintf(stderr,"[totk] RomFS overlay %s missing: make it with\n  .venv/bin/python scripts/make_output_res_overlay.py %ux%u%s%s --version " TOTK_GAME_DIR "%s%s\n",d,w,h,*scene?" --scene ":"",*scene?scene+7:"",out?" --output-root ":"",out?out:"");
    runtime_fail("HeapDef overlay for this output / scene size missing (see the line above)");}
   overlay_load(d,1);}
- const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0"))mods_load(mods);
+ ModPlan *plan=runtime_mods_plan();
+ if(!plan->vanilla&&plan->managed){
+  managed_builtins=mods_romfs_active(".",mods_process_env,NULL);
+  for(size_t k=0;k<plan->count;k++)if(!plan->items[k].patch){
+   overlay_managed=&plan->items[k];overlay_priority=k;
+   /* Proof keys use the stable plan-relative root, not descriptor numbering. */
+   const char *planpath=getenv("TOTK_MODS_PLAN");char stable[8192];
+   const char *slash=planpath?strrchr(planpath,'/'):NULL;
+   need(slash&&snprintf(stable,sizeof stable,"%.*s/%s",(int)(slash-planpath),planpath,overlay_managed->path)<(int)sizeof stable,"[mods] RomFS stable root path");
+   overlay_load(stable,1);
+  }
+  overlay_managed=NULL;managed_resolve();
+ }else if(!plan->vanilla){const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0"))overlay_load(mods,0);}
  drs_init(romfs_dir);
  added_init();
  if(noverlay)qsort(overlays,noverlay,sizeof(*overlays),overlay_order);
@@ -469,10 +514,11 @@ static void fs_log(const char *what,const char *path){static _Atomic int on=-1;s
 void runtime_fs_log(const char *what,const char *path){fs_log(what,path);}
 unsigned runtime_romfs_open(uint64_t *out,const char *path,int mode) {
  fs_log("rom",path?path:"(null)");
- if(!out||mode!=1)return UNSUPPORTED;const char *p=rom_path(path);if(!p)return NOT_FOUND;uint32_t ov=0;uint64_t i=romfs_lookup_file_fast(p,&ov);if(i==UINT64_MAX)return NOT_FOUND;
- int fd=-1;
- if(ov&&!overlays[ov-1].memory){const Overlay *o=&overlays[ov-1];fd=open(o->path,O_RDONLY|O_CLOEXEC);struct stat st;
-  if(fd<0||fstat(fd,&st)!=0||(uint64_t)st.st_size!=o->size||st.st_dev!=o->dev||st.st_ino!=o->ino||st.st_mtimespec.tv_sec!=o->mtime.tv_sec||st.st_mtimespec.tv_nsec!=o->mtime.tv_nsec){
+ if(!out||mode!=1)return UNSUPPORTED;const char *p=rom_path(path);if(!p)return NOT_FOUND;uint64_t i=file_index(p);if(i==UINT64_MAX)return NOT_FOUND;
+ uint32_t ov=overlay_slot(i);int fd=-1;
+ if(ov&&!overlays[ov-1].memory){const Overlay *o=&overlays[ov-1];fd=o->managed?mods_openat(o->rootfd,o->name,0):open(o->path,O_RDONLY|O_CLOEXEC);struct stat st;
+  if(fd<0||fstat(fd,&st)!=0||(uint64_t)st.st_size!=o->size||st.st_dev!=o->dev||st.st_ino!=o->ino||st.st_mtimespec.tv_sec!=o->mtime.tv_sec||st.st_mtimespec.tv_nsec!=o->mtime.tv_nsec||
+     (o->managed&&(st.MOD_CTIM.tv_sec!=o->ctime.tv_sec||st.MOD_CTIM.tv_nsec!=o->ctime.tv_nsec))){
    fprintf(stderr,"[totk] RomFS overlay: %s is missing or changed since the start check\n",o->path);runtime_fail("RomFS overlay file changed while the game ran (restart the game)");}}
  pthread_mutex_lock(&lock);uint64_t h=romfs_htable_alloc_locked(&htable,i+1,ov,fd);pthread_mutex_unlock(&lock);if(h){*out=h;return 0;}runtime_fail("file handle table full");return INVALID;
 }
